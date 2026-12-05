@@ -1,0 +1,322 @@
+﻿diff --git a/Core/GameEngineDevice/Include/W3DDevice/GameClient/BaseHeightMap.h b/Core/GameEngineDevice/Include/W3DDevice/GameClient/BaseHeightMap.h
+index 94130e2..f57f8d2 100644
+--- a/Core/GameEngineDevice/Include/W3DDevice/GameClient/BaseHeightMap.h
++++ b/Core/GameEngineDevice/Include/W3DDevice/GameClient/BaseHeightMap.h
+@@ -135,6 +135,10 @@ public:
+ 	/// GeneralsX @feature ZeroHourEarth 13/11/2026 The height map was rewritten under us (the World Exploration
+ 	/// window scrolled, or a streamed chunk arrived): new height range, rebuild the drawn terrain next frame.
+ 	void streamTerrainChanged();
++	/// GeneralsX @feature ZeroHourEarth Only the cells in [x0, x1] x [y0, y1] (bordered map coordinates) were
++	/// rewritten - one streamed chunk: they join the dirty rectangles the next frame rebuilds (flushTerrainHeightChanges)
++	/// instead of the whole drawn terrain. With every rectangle taken, the whole terrain is rebuilt as before.
++	void streamTerrainRegionChanged(Int x0, Int y0, Int x1, Int y1);
+ 	void streamWaterChanged(const Int *boxes, Int count);	///< GeneralsX @feature ZeroHourEarth: the streamed water areas changed: the soft shore again
+ #if RTS_ZEROHOUR
+ 	/// GeneralsX @feature ZeroHourEarth 13/11/2026 The streamed window's roads (W3DRoadBuffer::loadStreamRoads);
+diff --git a/Core/GameEngineDevice/Source/W3DDevice/GameClient/BaseHeightMap.cpp b/Core/GameEngineDevice/Source/W3DDevice/GameClient/BaseHeightMap.cpp
+index f3b21b9..e5a8b80 100644
+--- a/Core/GameEngineDevice/Source/W3DDevice/GameClient/BaseHeightMap.cpp
++++ b/Core/GameEngineDevice/Source/W3DDevice/GameClient/BaseHeightMap.cpp
+@@ -2615,6 +2615,43 @@ void BaseHeightMapRenderObjClass::streamTerrainChanged()
+ 	}
+ }
+ 
++void BaseHeightMapRenderObjClass::streamTerrainRegionChanged(Int x0, Int y0, Int x1, Int y1)
++{
++	if (m_map == nullptr) {
++		return;
++	}
++	m_minHeight = m_map->getMinSample() * MAP_HEIGHT_SCALE;
++	m_maxHeight = m_map->getMaxSample() * MAP_HEIGHT_SCALE;
++	if (m_needFullUpdate) {
++		return;		// the whole terrain is rebuilt next frame anyway
++	}
++	IRegion2D cells;
++	cells.lo.x = x0; cells.lo.y = y0;
++	cells.hi.x = x1; cells.hi.y = y1;
++	// one that touches it takes it (neighbouring chunks of one frame), else a free rectangle
++	Int target = -1;
++	for (Int i = 0; i < m_numDirtyRegions && target < 0; i++) {
++		const IRegion2D &r = m_dirtyRegions[i];
++		if (cells.lo.x <= r.hi.x + 1 && r.lo.x <= cells.hi.x + 1 && cells.lo.y <= r.hi.y + 1 && r.lo.y <= cells.hi.y + 1)
++			target = i;
++	}
++	if (target >= 0) {
++		IRegion2D &r = m_dirtyRegions[target];
++		if (cells.lo.x < r.lo.x) r.lo.x = cells.lo.x;
++		if (cells.lo.y < r.lo.y) r.lo.y = cells.lo.y;
++		if (cells.hi.x > r.hi.x) r.hi.x = cells.hi.x;
++		if (cells.hi.y > r.hi.y) r.hi.y = cells.hi.y;
++	} else if (m_numDirtyRegions < MAX_DIRTY_REGIONS) {
++		m_dirtyRegions[m_numDirtyRegions++] = cells;
++	} else {
++		streamTerrainChanged();		// no room: rebuild it all, as before
++		return;
++	}
++	if (TheTacticalView) {
++		TheTacticalView->onHeightMapChanged();
++	}
++}
++
+ /** GeneralsX @feature ZeroHourEarth 13/11/2026 The streamed water areas were made again (a shift, a chunk that
+ came): the terrain tiles that blend softly into the water are found again - only under the water areas (`boxes`:
+ x0 y0 x1 y1 world units each), a whole-map scan is ~330,000 tiles. */
+diff --git a/Core/GameEngineDevice/Source/W3DDevice/GameClient/GXWorldStream.cpp b/Core/GameEngineDevice/Source/W3DDevice/GameClient/GXWorldStream.cpp
+index fed58a0..f5edeaf 100644
+--- a/Core/GameEngineDevice/Source/W3DDevice/GameClient/GXWorldStream.cpp
++++ b/Core/GameEngineDevice/Source/W3DDevice/GameClient/GXWorldStream.cpp
+@@ -91,6 +91,7 @@
+ #include "GameLogic/Module/BodyModule.h"
+ #include "GameLogic/Module/CreateModule.h"
+ #include "GameLogic/Module/NeutronMissileSlowDeathUpdate.h"
++#include "GameLogic/Module/NeutronMissileUpdate.h"
+ #include "GameLogic/Object.h"
+ #include "GameLogic/ObjectIter.h"
+ #include "GameLogic/PartitionManager.h"
+@@ -154,6 +155,8 @@ const Int kEdgeMargin = 3;
+ const Int kObjectRing = 5;
+ const Int kObjectKeep = 6;
+ const Int kRoadRing = 7;
++/// at most this many chunks written at once rebuild only their own cells of the drawn terrain; more: all of it
++const Int kPartialTerrainMax = 6;
+ const Int kStartRing = 4;
+ const Int kLatePerFrame = 6;
+ const double kPathDelay = 0.5;
+@@ -554,6 +557,7 @@ public:
+ 
+ 	virtual void onMapLoaded() override;
+ 	virtual void logicUpdate() override;
++	void logicUpdateBody();
+ 	virtual void onGameEnded() override;
+ 	virtual Bool isActive() const override { return m_active; }
+ 	virtual void drawOverlay() override;
+@@ -757,6 +761,15 @@ private:
+ 	Int m_roadPieces = 0, m_roadSegments = 0;
+ 	double m_lastRoadMs = 0.0;
+ 	double m_lastVisualMs = 0.0, m_lastPathMs = 0.0, m_lastRoadPrepMs = 0.0;
++	// ZHE_FPSLOG: where the last logic frame's time went (ms), for the [ZHEHITCH] line of a slow frame
++	struct FrameCost { double total, pump, late, ring, bridges, terrain, roads, trees, radar, rest; Int lateChunks; Bool paths; };
++	FrameCost m_cost = {};
++	// cells written since the drawn terrain was last told (applyTerrain), and whether all of it must be rebuilt (a shift)
++	std::vector<IRegion2D> m_terrainCells;
++	Bool m_terrainAll = FALSE;
++	FrameCost m_worstCost = {};			// the slowest logic frame since the last drawn frame
++	double m_logicMsSinceDraw = 0.0;	// all of World Exploration's logic since the last drawn frame
++	Int m_logicFramesSinceDraw = 0;
+ 	double m_roadDue = 0.0;								///< a rebuild of the roads is wanted at this time (after a shift: soon, not now)
+ 	std::string m_bridgeSignature;				///< the bridges standing now, so an unchanged set is not rebuilt
+ 	Int m_bridges = 0, m_bridgeCandidates = 0;
+@@ -1378,6 +1391,12 @@ void GXWorldStream::applyTerrain(Chunk *c, WorldHeightMap *map)
+ 		}
+ 	}
+ 	map->streamRecomputeCliffs(x0 - 1, y0 - 1, x0 + m_n, y0 + m_n);
++	// the drawn terrain to rebuild: the chunk, the ring the blend reached, and two cells more (a vertex takes its
++	// normal and its light from its neighbours)
++	IRegion2D cells;
++	cells.lo.x = x0 - 3; cells.lo.y = y0 - 3;
++	cells.hi.x = x0 + m_n + 2; cells.hi.y = y0 + m_n + 2;
++	m_terrainCells.push_back(cells);
+ 	c->applied = TRUE;
+ 	m_terrainDirty = TRUE;
+ 	m_waterDirty = TRUE;
+@@ -1722,8 +1741,19 @@ void GXWorldStream::terrainChanged(Bool rebuildPaths)
+ 	if (m_waterDirty) rebuildWater();
+ 	const double t0 = wsNow();
+ 	if (TheTerrainRenderObject != nullptr) {
+-		TheTerrainRenderObject->streamTerrainChanged();
++		// a chunk or a few written into the window: rebuild only their cells next frame (a whole rebuild of the drawn
++		// terrain took ~0.3 s of one frame in the big window); a shift, or many chunks at once: all of it
++		if (m_terrainAll || m_terrainCells.empty() || (Int)m_terrainCells.size() > kPartialTerrainMax) {
++			TheTerrainRenderObject->streamTerrainChanged();
++		} else {
++			for (size_t k = 0; k < m_terrainCells.size(); ++k) {
++				const IRegion2D &r = m_terrainCells[k];
++				TheTerrainRenderObject->streamTerrainRegionChanged(r.lo.x, r.lo.y, r.hi.x, r.hi.y);
++			}
++		}
+ 	}
++	m_terrainCells.clear();
++	m_terrainAll = FALSE;
+ 	const double t1 = wsNow();
+ 	if (rebuildPaths && TheAI != nullptr && TheAI->pathfinder() != nullptr) {
+ 		TheAI->pathfinder()->rebuildAfterWorldShift();
+@@ -3282,11 +3312,16 @@ void GXWorldStream::shiftWorld(Int dcx, Int dcy)
+ 			goals.push_back(std::make_pair(obj->getID(), *ai->getGoalPosition()));
+ 		}
+ 	}
++	static const NameKeyType s_nukeUpdate = NAMEKEY("NeutronMissileUpdate");
+ 	for (Object *obj = TheGameLogic->getFirstObject(); obj != nullptr; obj = obj->getNextObject()) {
+ 		Coord3D pos = *obj->getPosition();
+ 		pos.x -= dx;
+ 		pos.y -= dy;
+ 		obj->setPosition(&pos);
++		// a nuke in flight keeps its target in window units too: it would come down on another spot of the world
++		if (NeutronMissileUpdate *nuke = (NeutronMissileUpdate *)obj->findUpdateModule(s_nukeUpdate)) {
++			nuke->gxShiftTarget(dx, dy);
++		}
+ 	}
+ 	if (TheTacticalView != nullptr) {
+ 		TheTacticalView->setStreamLimit(nullptr);		// a jump by a chunk, not a step toward the edge; set again next frame
+@@ -3317,6 +3352,7 @@ void GXWorldStream::shiftWorld(Int dcx, Int dcy)
+ 	m_waterDirty = TRUE;		// every water area moved with the ground
+ 	rebuildBridges(TRUE);
+ 	const double tBridges = wsNow();
++	m_terrainAll = TRUE;		// every cell moved: the whole drawn terrain is rebuilt
+ 	terrainChanged(TRUE);
+ 	m_pathsDirty = FALSE;
+ 	updateObjectRing();
+@@ -3388,12 +3424,28 @@ void GXWorldStream::shiftWorld(Int dcx, Int dcy)
+ 
+ void GXWorldStream::logicUpdate()
+ {
++	const double w0 = wsNow();
++	logicUpdateBody();
++	const double whole = (wsNow() - w0) * 1000.0;
++	m_cost.rest = whole - m_cost.total;		// what came after the measured part (zombies, camera, driving)
++	m_cost.total = whole;
++	m_logicMsSinceDraw += whole;
++	++m_logicFramesSinceDraw;
++	if (whole > m_worstCost.total) m_worstCost = m_cost;
++}
++
++void GXWorldStream::logicUpdateBody()
++{
++	const double c0 = wsNow();
++	m_cost = FrameCost();
+ 	pump();
++	m_cost.pump = (wsNow() - c0) * 1000.0;
+ 	if (!m_active) return;
+ 	WorldHeightMap *map = TheTerrainVisual != nullptr ? TheTerrainVisual->getLogicHeightMap() : nullptr;
+ 	if (map == nullptr) return;
+ 	handleKeys();
+ 	driveWithKeys();
++	const double c1 = wsNow();
+ 
+ 	// chunks that arrived after their place came into the window (the big window: a few a frame, nearest the camera
+ 	// first - it fills in while the game runs)
+@@ -3423,6 +3475,7 @@ void GXWorldStream::logicUpdate()
+ 		}
+ 	}
+ 	const double now = wsNow();
++	m_cost.late = (now - c1) * 1000.0;
+ 	if (late) {
+ 		// a bridge may have come with the chunk; the pathfinder (a layer per bridge, the new ground's cells) is rebuilt
+ 		// a moment later, once for all the chunks coming now
+@@ -3430,11 +3483,15 @@ void GXWorldStream::logicUpdate()
+ 		if (!m_pathsDirty) m_pathsDue = now + (bigWindow() ? kPathDelay : 0.0);
+ 		m_pathsDirty = TRUE;
+ 	}
++	const double c2 = wsNow();
++	m_cost.bridges = (c2 - now) * 1000.0;
+ 	// the camera went to another chunk of the big window: the town, the roads, the trees and the bridges follow it
+ 	if (bigWindow()) {
+ 		Int fx, fy;
+ 		if (focusChunk(&fx, &fy) && (fx != m_focusCx || fy != m_focusCy)) {
++			const double r0 = wsNow();
+ 			updateObjectRing();
++			m_cost.ring = (wsNow() - r0) * 1000.0;
+ 			if (rebuildBridges(FALSE)) {
+ 				if (!m_pathsDirty) m_pathsDue = now;
+ 				m_pathsDirty = TRUE;
+@@ -3447,21 +3504,33 @@ void GXWorldStream::logicUpdate()
+ 	}
+ 	const Bool paths = m_pathsDirty && now >= m_pathsDue;
+ 	if (paths) m_pathsDirty = FALSE;
++	const double c3 = wsNow();
++	m_cost.bridges += (c3 - c2) * 1000.0 - m_cost.ring;
+ 	if (late || paths || m_terrainDirty) {
+ 		terrainChanged(paths);
+ 	}
++	const double c4 = wsNow();
++	m_cost.terrain = (c4 - c3) * 1000.0;
++	m_cost.paths = paths;
+ 	if (late) {
+ 		if (!m_roadsDirty) m_roadDue = m_lastRoadBuild + kRoadDebounce;
+ 		m_roadsDirty = TRUE;
+ 		m_radarDirty = TRUE;
+ 	}
+ 	if (m_roadsDirty && now >= m_roadDue) rebuildRoads();
++	const double c5 = wsNow();
++	m_cost.roads = (c5 - c4) * 1000.0;
+ 	if (late && !m_treesDirty) {
+ 		m_treesDirty = TRUE;
+ 		m_treesDue = now + kRoadDebounce;		// several chunks often come together
+ 	}
+ 	if (m_treesDirty && now >= m_treesDue) rebuildTrees();
++	const double c6 = wsNow();
++	m_cost.trees = (c6 - c5) * 1000.0;
+ 	if (m_radarDirty && now - m_lastRadar >= kRadarInterval) refreshRadar();
++	m_cost.radar = (wsNow() - c6) * 1000.0;
++	m_cost.lateChunks = late ? 1 : 0;
++	m_cost.total = (wsNow() - c0) * 1000.0;
+ 	if (now - m_lastRetry >= 1.0) {
+ 		m_lastRetry = now;
+ 		retryIncomplete();
+@@ -3713,11 +3782,23 @@ void GXWorldStream::drawOverlay()
+ 		static std::vector<double> s_ms;
+ 		const std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now();
+ 		if (s_last.time_since_epoch().count() != 0) {
+-			s_ms.push_back(std::chrono::duration<double, std::milli>(now - s_last).count());
++			const double frameMs = std::chrono::duration<double, std::milli>(now - s_last).count();
++			s_ms.push_back(frameMs);
++			// a slow frame: how much of it was World Exploration's logic, and which part of that
++			if (frameMs > 100.0) {
++				const FrameCost &w = m_worstCost;
++				fprintf(stderr, "[ZHEHITCH] frame=%.0f ms, logic %d frame(s) %.1f ms; worst: total %.1f pump %.1f late %.1f "
++					"ring %.1f bridges %.1f terrain %.1f%s roads %.1f (prep %.1f) trees %.1f radar %.1f rest %.1f\n",
++					frameMs, m_logicFramesSinceDraw, m_logicMsSinceDraw, w.total, w.pump, w.late, w.ring, w.bridges, w.terrain,
++					w.paths ? "(paths)" : "", w.roads, m_lastRoadPrepMs, w.trees, w.radar, w.rest);
++			}
+ 		} else {
+ 			s_secondStart = now;
+ 		}
+ 		s_last = now;
++		m_worstCost = FrameCost();
++		m_logicMsSinceDraw = 0.0;
++		m_logicFramesSinceDraw = 0;
+ 		if (now - s_secondStart >= std::chrono::seconds(1) && !s_ms.empty()) {
+ 			std::vector<double> sorted(s_ms);
+ 			std::sort(sorted.begin(), sorted.end());
+diff --git a/GeneralsMD/Code/GameEngine/Include/GameLogic/Module/NeutronMissileUpdate.h b/GeneralsMD/Code/GameEngine/Include/GameLogic/Module/NeutronMissileUpdate.h
+index 27332eb..aca64be 100644
+--- a/GeneralsMD/Code/GameEngine/Include/GameLogic/Module/NeutronMissileUpdate.h
++++ b/GeneralsMD/Code/GameEngine/Include/GameLogic/Module/NeutronMissileUpdate.h
+@@ -107,6 +107,11 @@ public:
+ 	virtual UpdateSleepTime update() override;
+ 	virtual void onDelete() override;
+ 
++	/// GeneralsX @feature ZeroHourEarth World Exploration slid the world by (dx, dy) under the missile
++	/// (GXWorldStream::shiftWorld moves the object itself): its target and the decal on the ground follow, so it
++	/// still comes down on the spot it was fired at.
++	void gxShiftTarget(Real dx, Real dy);
++
+ private:
+ 
+ 	MissileStateType m_state;						///< the behavior state of the missile
+diff --git a/GeneralsMD/Code/GameEngine/Source/GameLogic/Object/Update/NeutronMissileUpdate.cpp b/GeneralsMD/Code/GameEngine/Source/GameLogic/Object/Update/NeutronMissileUpdate.cpp
+index c15aaef..bf52abf 100644
+--- a/GeneralsMD/Code/GameEngine/Source/GameLogic/Object/Update/NeutronMissileUpdate.cpp
++++ b/GeneralsMD/Code/GameEngine/Source/GameLogic/Object/Update/NeutronMissileUpdate.cpp
+@@ -465,6 +465,22 @@ void NeutronMissileUpdate::onDie( const DamageInfo *damageInfo )
+ 	m_deliveryDecal.clear();
+ }
+ 
++//-------------------------------------------------------------------------------------------------
++void NeutronMissileUpdate::gxShiftTarget(Real dx, Real dy)
++{
++	m_targetPos.x -= dx;
++	m_targetPos.y -= dy;
++	m_intermedPos.x -= dx;
++	m_intermedPos.y -= dy;
++	// the delivery circle on the ground was laid at launch: lay it again where the target is now
++	if (m_isLaunched && m_state != DEAD)
++	{
++		m_deliveryDecal.clear();
++		getNeutronMissileUpdateModuleData()->m_deliveryDecalTemplate.createRadiusDecal(m_targetPos,
++			getNeutronMissileUpdateModuleData()->m_deliveryDecalRadius, getObject()->getControllingPlayer(), m_deliveryDecal);
++	}
++}
++
+ //-------------------------------------------------------------------------------------------------
+ void NeutronMissileUpdate::detonate()
+ {

@@ -1,0 +1,217 @@
+diff --git a/HANDOFF/night-2026-12-04/before/chunkgen.v27.py b/worldserver/chunkgen.py
+index b8d90a4..77f2ad7 100644
+--- a/HANDOFF/night-2026-12-04/before/chunkgen.v27.py
++++ b/worldserver/chunkgen.py
+@@ -38,7 +38,7 @@ MARGIN = 72                 # cells of context around a block; must exceed the r
+                             # approach embankment: up to ~600 units)
+ PAD_REACH = 30              # a building levels the ground at most this many cells from its centre
+ ZBASE = 4000.0              # world z of the session's reference elevation: room below for valleys and seas
+-GEN_VERSION = 27  # bump when the output for the same input changes (invalidates cached chunks)
++GEN_VERSION = 28  # bump when the output for the same input changes (invalidates cached chunks)
+ 
+ # ground classes, in the order of the texture palette of the base map (worldmap.py writes the same list)
+ GROUND_CLASSES = ['GrassMediumType1', 'GrassMediumType11', 'DirtMediumType1', 'SandMediumType1', 'RocksMediumType1',
+@@ -193,6 +193,44 @@ def _length(p):
+     return float(np.hypot(*np.diff(p, axis=0).T).sum()) if len(p) > 1 else 0.0
+ 
+ 
++def _block_levels(cm, grp, nlev, off, nb):
++    """(04/12/2026) The water level group of each 8 x 8 block of a chunk ((nb, nb), -1: no water): the highest group
++    at least half of its water cells reach; then a raised piece smaller than a fifth of the chunk's water (at least
++    4 blocks) goes down a level - DEM noise over a river, not a pond above it or the reach above a weir."""
++    bg = np.full((nb, nb), -1, np.int32)
++    jj, ii = np.nonzero(cm)
++    if not len(jj):
++        return bg
++    bj, bi = (jj + off[0]) // 8, (ii + off[1]) // 8
++    key = bj * nb + bi
++    tot = np.bincount(key, minlength=nb * nb).reshape(nb, nb)
++    g = grp[jj, ii]
++    for gi in range(nlev):
++        reach = np.bincount(key, weights=(g >= gi), minlength=nb * nb).reshape(nb, nb)
++        bg[(tot > 0) & (reach * 2 >= tot)] = gi
++    bg[(tot > 0) & (bg < 0)] = 0
++    small = max(4, int(0.2 * int((tot > 0).sum())))
++    for gi in range(nlev - 1, 0, -1):
++        up = bg >= gi
++        seen = np.zeros_like(up)
++        for sj, si in zip(*np.nonzero(up)):
++            if seen[sj, si]:
++                continue
++            comp, stack = [], [(sj, si)]
++            seen[sj, si] = True
++            while stack:
++                y, x = stack.pop()
++                comp.append((y, x))
++                for y2, x2 in ((y + 1, x), (y - 1, x), (y, x + 1), (y, x - 1)):
++                    if 0 <= y2 < nb and 0 <= x2 < nb and up[y2, x2] and not seen[y2, x2]:
++                        seen[y2, x2] = True
++                        stack.append((y2, x2))
++            if len(comp) < small:
++                for y, x in comp:
++                    bg[y, x] = gi - 1
++    return bg
++
++
+ def _densify(p, step):
+     """The polyline with a point at least every `step` units (its own points kept)."""
+     p = np.asarray(p, float)
+@@ -522,6 +560,7 @@ class _Region:
+                 rects.append([np.array([(cx + u * c - v * s, cy + u * s + v * c)
+                                         for u, v in ((-L / 2, -W / 2), (L / 2, -W / 2), (L / 2, W / 2), (-L / 2, W / 2))])])
+         self.pitch_mask = self.raster(rects, vertices=False) if rects else None
++        self._dry_roads()
+         self._sidewalks()
+         self._roads()
+         self._water()
+@@ -778,6 +817,52 @@ class _Region:
+                     k = k1 + 1
+         self.data.roads = list(self.data.roads) + made
+ 
++    def _dry_roads(self):
++        """(04/12/2026) A road out in the water without a bridge (a path along a weir, a footbridge not tagged as one,
++        a road through a badly drawn river): cut away where it runs over open water. Its level bed kept the ground
++        dry just above the surface - a straight strip of land across the river (Prague's Vltava, Poltar).
++        The water's edge (2 cells in) keeps its roads: a quay or a bank road stays where the polygon is coarse."""
++        if not self.data.water or not self.data.roads:
++            return
++        wm = self.raster([a.rings for a in self.data.water], vertices=True)
++        open_w = wm.copy()
++        for _ in range(2):                                            # 2 cells in from every shore
++            e = open_w.copy()
++            e[1:, :] &= open_w[:-1, :]; e[:-1, :] &= open_w[1:, :]
++            e[:, 1:] &= open_w[:, :-1]; e[:, :-1] &= open_w[:, 1:]
++            e[0, :] = e[-1, :] = False; e[:, 0] = e[:, -1] = False
++            open_w = e
++        if not open_w.any():
++            return
++        upm, rw, rh = self.grid.upm, self.rw, self.rh
++        kept, cut = [], 0
++        for r in self.data.roads:
++            if r.bridge:
++                kept.append(r)
++                continue
++            p = _densify(r.pts, CELL_UNITS)
++            i = np.clip(np.round(self.fx(p[:, 0])).astype(int), 0, rw - 1)
++            j = np.clip(np.round(self.fy(p[:, 1])).astype(int), 0, rh - 1)
++            wet = open_w[j, i]
++            if not wet.any():
++                kept.append(r)
++                continue
++            cut += 1
++            k = 0
++            while k < len(p):
++                if wet[k]:
++                    k += 1
++                    continue
++                k1 = k
++                while k1 + 1 < len(p) and not wet[k1 + 1]:
++                    k1 += 1
++                piece = p[k:k1 + 1]
++                if len(piece) >= 2 and _length(piece) >= 4.0 * upm:
++                    kept.append(worlddata.Road(r.kind, piece, False, upm))
++                k = k1 + 1
++        if cut:
++            self.data.roads = kept
++
+     # ---- roads: a level bed across the road, following the smoothed terrain along it
+     def _roads(self):
+         rw, rh = self.rw, self.rh
+@@ -876,6 +961,9 @@ class _Region:
+         if not wm.any():
+             return
+         level = np.full((rh, rw), np.nan)
++        # (04/12/2026) a river is one sheet of water: only lakes, ponds and reservoirs get a level of their own
++        rivers = [a.rings for a in self.water_areas if a.kind in ('river', 'canal', 'riverbank', 'stream')]
++        river_m = self.raster(rivers, vertices=True) if rivers else None
+         for ccy in range(self.gj0 // n, (self.gj0 + rh - 1) // n + 1):
+             for ccx in range(self.gi0 // n, (self.gi0 + rw - 1) // n + 1):
+                 a0, b0 = ccx * n - self.gi0, ccy * n - self.gj0           # the chunk's first vertex in the region
+@@ -896,16 +984,20 @@ class _Region:
+                 grp = np.zeros(e.shape, np.int32)
+                 for gi, lv in enumerate(levels):                   # ascending: the highest level a cell reaches
+                     grp[e >= lv - 1.0] = gi
+-                lv_cells = np.asarray(levels)[grp]
++                if river_m is not None:
++                    grp[river_m[j0:j1, i0:i1]] = 0
++                # (04/12/2026) ONE level per 8 x 8 block (the rectangles' unit), and a higher level only for a big
++                # piece of water: over a river the elevation data wanders 2-3 m, and single blocks lifted to the
++                # next level stood as a mosaic of raised surfaces whose edges crossed the river as straight strips
++                bg = _block_levels(cm, grp, len(levels), (j0 - b0, i0 - a0), n // 8)
++                jj, ii = np.nonzero(cm)
++                cg = bg[(jj + j0 - b0) // 8, (ii + i0 - a0) // 8]
+                 sub = level[j0:j1, i0:i1]
+-                sub[cm] = lv_cells[cm]
++                sub[jj, ii] = np.asarray(levels)[cg]
+                 for gi, lv in enumerate(levels):
+-                    m = cm & (grp == gi)
+-                    if not m.any():
++                    blocks = bg == gi
++                    if not blocks.any():
+                         continue
+-                    blocks = np.zeros((n // 8, n // 8), bool)
+-                    jj, ii = np.nonzero(m)
+-                    blocks[(jj + j0 - b0) // 8, (ii + i0 - a0) // 8] = True
+                     for bx0, by0, bx1, by1 in _block_rects(blocks):
+                         # vertices of the blocks plus the first vertex of the next block: no gap at a chunk edge
+                         self.water_rects.setdefault((ccx, ccy), []).append(
+@@ -1397,6 +1489,7 @@ class _Region:
+         self._park_marks()
+         self._pitch_marks()
+         self._rail_props()
++        self._tunnel_portals()
+         self._site_fences()
+         self._fuel_points()
+ 
+@@ -1631,6 +1724,37 @@ class _Region:
+             circle.append((r * math.cos(math.tau - 2.0 / r), r * math.sin(math.tau - 2.0 / r)))
+             line(*circle)
+ 
++    def _tunnel_portals(self):
++        """(04/12/2026) A portal (the game's TrainTunnel: a rock face with the mouth) where a railway or a road goes
++        into a tunnel: at each end of a tunnel line that meets an open track of its own sort, the mouth towards the
++        open track, the rock over the tunnel. The tunnel itself is not drawn (a train or a unit stops at the mouth)."""
++        upm = self.grid.upm
++        rails = ('rail', 'rail_side')
++        tun = [q for q in getattr(self.data, 'tunnels', ())
++               if len(q.pts) >= 2 and (q.kind in rails or (q.width >= 5.0 * upm and q.kind != 'service'))]
++        if not tun:
++            return
++        ends = {}                                                   # open ends on a 4 m grid -> rail?
++        for r in self.roads:
++            for e in (r.pts[0], r.pts[-1]):
++                ends.setdefault((int(e[0] // (4 * upm)), int(e[1] // (4 * upm))), set()).add(r.kind in rails)
++        placed = []
++        for q in tun:
++            rail = q.kind in rails
++            p = _densify(q.pts, 4.0 * upm)
++            for e, inner in ((p[0], p[min(len(p) - 1, 4)]), (p[-1], p[max(0, len(p) - 5)])):
++                kx, ky = int(e[0] // (4 * upm)), int(e[1] // (4 * upm))
++                if not any(rail in ends.get((kx + a, ky + b), ()) for a in (-1, 0, 1) for b in (-1, 0, 1)):
++                    continue                                        # cut at a tile's edge, or a tunnel in a tunnel
++                if any((x - e[0]) ** 2 + (y - e[1]) ** 2 < (25.0 * upm) ** 2 for x, y in placed):
++                    continue                                        # tracks side by side: one portal
++                dx, dy = float(inner[0] - e[0]), float(inner[1] - e[1])
++                if dx * dx + dy * dy < 1e-6:
++                    continue
++                placed.append((float(e[0]), float(e[1])))
++                # the model's mouth faces +x, its rock lies along -x: -x into the tunnel
++                self.spots.append(('TrainTunnel', float(e[0]), float(e[1]), math.atan2(-dy, -dx), 9, 30.0, True))
++
+     def _rail_props(self):
+         """Level crossings (a gate on the right of each approach of a paved road, a crossbuck beside it; a track gets
+         the crossbuck only) and goods wagons standing on about half of the sidings."""
+@@ -2305,6 +2429,13 @@ class _Region:
+         # what the region laid out (car park bays, pitches, level crossings, wagons): placed where they fall
+         for name, x, y, ang, salt, gap, road_ok in getattr(self, 'spots', ()):
+             if ox <= x < ox + size and oy <= y < oy + size:
++                if name == 'TrainTunnel':                     # (04/12/2026) a portal stands in its hillside, always
++                    if gen.models.has_object(name):
++                        ix, iy = int(round(x)), int(round(y))
++                        z = float(self._z_at(np.array([x]), np.array([y]))[0])
++                        oid = (3 << 60) | ((salt & 0xF) << 52) | ((ix & 0x3FFFFFF) << 26) | (iy & 0x3FFFFFF)
++                        out.append((sid(name), KIND_PROP, 0, x - ox, y - oy, z, ang % math.tau, 1.0, oid))
++                    continue
+                 names = P.get(name)
+                 if names is None:
+                     names = [name] if gen.models.has_object(name) else []

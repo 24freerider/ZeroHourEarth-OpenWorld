@@ -1,0 +1,81 @@
+diff --git a/HANDOFF/night-2026-12-04/before/worlddata.py b/worldserver/worlddata.py
+index b70c012..7c1ce58 100644
+--- a/HANDOFF/night-2026-12-04/before/worlddata.py
++++ b/worldserver/worlddata.py
+@@ -184,10 +184,12 @@ DENSE_SHARE = 0.28        # ... and this share of the ground built over (Vienna
+ 
+ class TileData:
+     __slots__ = ('roads', 'buildings', 'water', 'waterlines', 'land', 'pois', 'bridges', 'pitches', 'extras_ok', 'ok',
+-                 'dense', 'squares')
++                 'dense', 'squares', 'urban', 'tunnels')
+ 
+     def __init__(self):
+         self.dense = False                                  # a dense big city (the whole tile, ~1.6 km square)
++        self.urban = False                                  # (04/12/2026, night) built up: Manhattan's big blocks too
++        self.tunnels = []                                   # (04/12/2026) railways and roads in a tunnel, Road
+         self.squares = []                                   # squares and pedestrian areas (Overpass), Area
+         self.roads, self.buildings, self.water, self.waterlines, self.land, self.pois = [], [], [], [], [], []
+         self.bridges = []                                   # deck outlines (OSM man_made=bridge), Area
+@@ -208,6 +210,7 @@ class Gathered:
+         self.bridges = []
+         self.pitches = []
+         self.squares = []
++        self.tunnels = []
+         self.complete = True
+ 
+ 
+@@ -275,8 +278,9 @@ class WorldData:
+         # ---------- roads and railways
+         extent, feats = layers.get('streets', (4096, []))
+         for gtype, parts, p in feats:
+-            if gtype != 2 or p.get('tunnel'):
++            if gtype != 2:
+                 continue
++            tunnel = bool(p.get('tunnel'))                  # (04/12/2026) not drawn: only its portals (td.tunnels)
+             kind = str(p.get('kind', ''))
+             if kind in SKIP_STREETS:
+                 continue
+@@ -301,10 +305,13 @@ class WorldData:
+             bridge = bool(p.get('bridge'))
+             if bridge and rk == 'parking_aisle':
+                 continue                                # the deck of a parking garage, not a bridge to build
++            if tunnel and rk in ('parking_aisle', 'footway', 'path', 'path_paved', 'pedestrian', 'cycleway'):
++                continue                                # an underpass for walkers, a garage ramp: nothing to show
++            dest = td.tunnels if tunnel else td.roads
+             for line in parts:
+                 for run in geo.clip_polyline(line, extent, extent):
+                     if len(run) >= 2:
+-                        emit(run, lambda a, rk=rk, bridge=bridge: td.roads.append(Road(rk, a, bridge, upm))
++                        emit(run, lambda a, rk=rk, bridge=bridge, dest=dest: dest.append(Road(rk, a, bridge, upm))
+                              if len(a) >= 2 else None)
+ 
+         # ---------- buildings (owned by the tile that holds the centre of the footprint)
+@@ -423,6 +430,7 @@ class WorldData:
+         km2 = side_m * side_m / 1e6
+         built = sum(b.area for b in td.buildings) / (upm * upm) / 1e6
+         td.dense = len(td.buildings) / km2 >= DENSE_PER_KM2 and built / km2 >= DENSE_SHARE
++        td.urban = built / km2 >= DENSE_SHARE
+         for b in td.buildings:
+             b.dense = td.dense
+         self._extras(tx, ty, td)
+@@ -433,6 +441,12 @@ class WorldData:
+         k = self._tile_range(x, y, x, y)[0]
+         return self.tile(*k).dense
+ 
++    def is_urban(self, x, y):
++        """(04/12/2026, night) Is world x / y in a built-up city tile (the share of built land alone, whatever the
++        number of buildings: Manhattan's few big blocks are not 'dense' by count)?"""
++        k = self._tile_range(x, y, x, y)[0]
++        return getattr(self.tile(*k), 'urban', False)
++
+     def tile(self, tx, ty):
+         td = self.tiles.get((tx, ty))
+         if td is None:
+@@ -490,6 +504,7 @@ class WorldData:
+             g.land += [a for a in td.land if _overlaps(a.bbox, x0, y0, x1, y1)]
+             g.pois += [p for p in td.pois if x0 <= p[1] <= x1 and y0 <= p[2] <= y1]
+             g.bridges += [a for a in td.bridges if _overlaps(a.bbox, x0, y0, x1, y1)]
++            g.tunnels += [r for r in getattr(td, 'tunnels', ()) if _overlaps(r.bbox, x0, y0, x1, y1)]
+         return g
+ 
+     def prefetch(self, x0, y0, x1, y1):

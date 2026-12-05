@@ -1,0 +1,43 @@
+diff --git a/HANDOFF/night-2026-12-04/before/gconst.py b/generator/gconst.py
+index e32af32..e871262 100644
+--- a/HANDOFF/night-2026-12-04/before/gconst.py
++++ b/generator/gconst.py
+@@ -92,6 +92,13 @@ STYLES = {
+         'apt': ['AsianApartment01', 'AsianApartmentSingle01', 'AsiaApartment02', 'CivilianHighrise01'],
+         'shop': ['SupplyWarehouse', 'WaterfrontWherehouse01', 'IndustrialBuilding02'],     # big halls only
+         'pub': ['GermanPub01', 'GermanPub02'],
++        # (04/12/2026, night) THE OLD TOWN: the houses of a historic street block - wall to wall, irregular - from the
++        # game's European town houses (half-timbered, white plaster, red brick, baroque, stone), not panel blocks
++        # (04/12/2026, night) a tower over 50 m: the game's high-rises and offices, not a panel block laid flat
++        'tower': ['EuroHighrise', 'EuroHighrise2', 'CivilianHighrise01', 'CivilianHighrise02', 'SovietBuilding',
++                  'AsianOffice01', 'AsianOffice02'],
++        'oldtown': ['CBGerbl01', 'CBGerbl02', 'CBGerbl03', 'CBGerbl04', 'CBGerbl05', 'CBGerbl06', 'GermanTownHouse1',
++                    'GermanTownHouse2', 'GreekHouse1', 'GreekShop', 'GermanPub02'],
+         'industrial': ['IndustrialBuilding01', 'IndustrialBuilding02', 'ToxinRepository', 'SupplyWarehouse', 'WaterfrontWherehouse01', 'WaterfrontWherehouse02', 'SovietRadioBuilding', 'OilRefinery', 'TechOilRefinery', 'StanOilTank01', 'StanOilTank02', 'ChemicalFactory', 'PharmaceuticalFactory', 'VehicleHanger01', 'StanHanger01', 'CivilianTEROilDepot'],
+         'farmhall': ['IndustrialBuilding01', 'WaterfrontWherehouse01', 'WaterfrontWherehouse02', 'BarnCoop', 'SupplyWarehouse'],
+         'hospital': ['TechHospital'],
+@@ -106,6 +113,7 @@ STYLES = {
+     'me': {
+         'house': ['Shack', 'MogadishuHouse06', 'MogadishuHouse04', 'MogadishuHouse12', 'MogadishuHouse13',
+                   'MogadishuHouse02', 'MogadishuArchedHouse'],
++        'tower': ['MogadishuHighrise01', 'MogadishuHighrise02', 'CivilianHighrise01', 'CivilianHighrise02', 'EuroHighrise'],
+         'apt': ['MogadishuSmallApartment', 'StanApartment02', 'StanApartment01', 'StanApartmentSingle01',
+                 'MogadishuHighrise02'],
+         'shop': ['StanSmallRetail01', 'StanSmallRetail02', 'StanSmallRetail03', 'StanConvenienceStore01',
+@@ -123,6 +131,7 @@ STYLES = {
+     # East Asia
+     'asia': {
+         'house': ['RiverHouse01', 'RiverHouse02', 'AsianApartmentUnit'],
++        'tower': ['AsianOffice01', 'AsianOffice02', 'AsianBank', 'CivilianHighrise01', 'CivilianHighrise02', 'EuroHighrise'],
+         'apt': ['AsianApartmentUnit', 'AsiaApartment02', 'AsianApartment01', 'AsianApartmentSingle01',
+                 'AsianApartmentComplex'],
+         'shop': ['AsianRetailStore01', 'AsianRetailStore02', 'ChinaRetail01', 'ChinaRetail02', 'AsianElectricRetail'],
+@@ -155,7 +164,7 @@ def region_style(lat, lon):
+     return 'eu'
+ 
+ # a special building that does not fit its footprint falls back to an ordinary one (never a giant model)
+-FALLBACK = {'pub': ['house'], 'shop': ['house'], 'civic': ['house'], 'church': ['house'],
++FALLBACK = {'tower': ['apt'], 'oldtown': ['house'], 'pub': ['house'], 'shop': ['house'], 'civic': ['house'], 'church': ['house'],
+             'industrial': ['farm', 'shed'], 'farm': ['shed'], 'hospital': ['civic', 'house'], 'farmhall': ['farm', 'shed'],
+             'sporthall': ['farmhall', 'shed'], 'mall': ['shop', 'house']}
+ 

@@ -1,0 +1,428 @@
+diff --git a/HANDOFF/night-2026-12-04/before/chunkgen.py b/worldserver/chunkgen.py
+index 15b3a3a..77f2ad7 100644
+--- a/HANDOFF/night-2026-12-04/before/chunkgen.py
++++ b/worldserver/chunkgen.py
+@@ -38,7 +38,7 @@ MARGIN = 72                 # cells of context around a block; must exceed the r
+                             # approach embankment: up to ~600 units)
+ PAD_REACH = 30              # a building levels the ground at most this many cells from its centre
+ ZBASE = 4000.0              # world z of the session's reference elevation: room below for valleys and seas
+-GEN_VERSION = 25  # bump when the output for the same input changes (invalidates cached chunks)
++GEN_VERSION = 28  # bump when the output for the same input changes (invalidates cached chunks)
+ 
+ # ground classes, in the order of the texture palette of the base map (worldmap.py writes the same list)
+ GROUND_CLASSES = ['GrassMediumType1', 'GrassMediumType11', 'DirtMediumType1', 'SandMediumType1', 'RocksMediumType1',
+@@ -193,6 +193,44 @@ def _length(p):
+     return float(np.hypot(*np.diff(p, axis=0).T).sum()) if len(p) > 1 else 0.0
+ 
+ 
++def _block_levels(cm, grp, nlev, off, nb):
++    """(04/12/2026) The water level group of each 8 x 8 block of a chunk ((nb, nb), -1: no water): the highest group
++    at least half of its water cells reach; then a raised piece smaller than a fifth of the chunk's water (at least
++    4 blocks) goes down a level - DEM noise over a river, not a pond above it or the reach above a weir."""
++    bg = np.full((nb, nb), -1, np.int32)
++    jj, ii = np.nonzero(cm)
++    if not len(jj):
++        return bg
++    bj, bi = (jj + off[0]) // 8, (ii + off[1]) // 8
++    key = bj * nb + bi
++    tot = np.bincount(key, minlength=nb * nb).reshape(nb, nb)
++    g = grp[jj, ii]
++    for gi in range(nlev):
++        reach = np.bincount(key, weights=(g >= gi), minlength=nb * nb).reshape(nb, nb)
++        bg[(tot > 0) & (reach * 2 >= tot)] = gi
++    bg[(tot > 0) & (bg < 0)] = 0
++    small = max(4, int(0.2 * int((tot > 0).sum())))
++    for gi in range(nlev - 1, 0, -1):
++        up = bg >= gi
++        seen = np.zeros_like(up)
++        for sj, si in zip(*np.nonzero(up)):
++            if seen[sj, si]:
++                continue
++            comp, stack = [], [(sj, si)]
++            seen[sj, si] = True
++            while stack:
++                y, x = stack.pop()
++                comp.append((y, x))
++                for y2, x2 in ((y + 1, x), (y - 1, x), (y, x + 1), (y, x - 1)):
++                    if 0 <= y2 < nb and 0 <= x2 < nb and up[y2, x2] and not seen[y2, x2]:
++                        seen[y2, x2] = True
++                        stack.append((y2, x2))
++            if len(comp) < small:
++                for y, x in comp:
++                    bg[y, x] = gi - 1
++    return bg
++
++
+ def _densify(p, step):
+     """The polyline with a point at least every `step` units (its own points kept)."""
+     p = np.asarray(p, float)
+@@ -350,6 +388,22 @@ def smoothstep(t):
+     return t * t * (3 - 2 * t)
+ 
+ 
++def _ring_gap(a, b):
++    """The least distance between the corners of one ring and the edges of the other (both ways), world units."""
++    def one(p, q):
++        qa, qb = q, np.roll(q, -1, axis=0)
++        d = qb - qa
++        l2 = np.maximum((d * d).sum(1), 1e-9)
++        best = 1e18
++        for x, y in p[:24]:
++            t = np.clip(((x - qa[:, 0]) * d[:, 0] + (y - qa[:, 1]) * d[:, 1]) / l2, 0, 1)
++            dd = np.hypot(qa[:, 0] + t * d[:, 0] - x, qa[:, 1] + t * d[:, 1] - y).min()
++            best = min(best, float(dd))
++        return best
++    a, b = np.asarray(a, float), np.asarray(b, float)
++    return min(one(a, b), one(b, a))
++
++
+ class _Block:
+     """Sections of a block of flats mapped one by one, joined (see _Region._merge_sections): it stands in for a
+     worlddata.Building."""
+@@ -415,7 +469,9 @@ class ChunkGenerator:
+         churches = {m for s in gconst.STYLES.values() for m in s.get('church', ())}
+         self.dense_models = {}
+         for cls in {c for s in gconst.STYLES.values() for c in s}:
+-            names = [m for s in gconst.STYLES.values() for m in s.get(cls, ())]
++            # (04/12/2026, night) the region's own models and the city's shared ones - not every region's: grass huts,
++            # a Mogadishu cathedral and Central Asian town halls stood in Bratislava's old town
++            names = list(st.get(cls, ())) or [m for s in gconst.STYLES.values() for m in s.get(cls, ())]
+             if cls in ('house', 'shop', 'civic', 'pub'):
+                 names += gconst.DENSE_MID
+             if cls != 'church':
+@@ -504,6 +560,7 @@ class _Region:
+                 rects.append([np.array([(cx + u * c - v * s, cy + u * s + v * c)
+                                         for u, v in ((-L / 2, -W / 2), (L / 2, -W / 2), (L / 2, W / 2), (-L / 2, W / 2))])])
+         self.pitch_mask = self.raster(rects, vertices=False) if rects else None
++        self._dry_roads()
+         self._sidewalks()
+         self._roads()
+         self._water()
+@@ -534,17 +591,77 @@ class _Region:
+                 continue
+             self.brects.append((b, mr))
+         self.brects = self._merge_sections(self.brects)
++        self.attached = self._attached(self.brects)
++        self.old_quarter = self._old_quarter(self.brects)
+         # where the blocks of flats stand (a tower block next to them is one too: _estate_tower)
+         self.flats_pts = [(b.cx, b.cy, b) for b, mr in self.brects
+                           if getattr(b, 'block', False) or id(b) in self.panel_ids or self._flats_shape(b, mr[2], mr[3])]
+ 
++    def _attached(self, brects):
++        """(04/12/2026, night) The ids of the buildings that stand wall to wall with another (within 1 m): a street
++        block of an old town, terraced houses - not a block of flats standing on its own in the green."""
++        upm = self.grid.upm
++        grid, out = {}, set()
++        for k, (b, mr) in enumerate(brects):
++            grid.setdefault((int(b.cx // 400), int(b.cy // 400)), []).append(k)
++        for k, (b, mr) in enumerate(brects):
++            gx, gy = int(b.cx // 400), int(b.cy // 400)
++            for kx in (gx - 1, gx, gx + 1):
++                for ky in (gy - 1, gy, gy + 1):
++                    for j in grid.get((kx, ky), ()):
++                        if j == k:
++                            continue
++                        o, mo = brects[j]
++                        g1 = 1.0 * upm
++                        if o.bbox[0] > b.bbox[2] + g1 or o.bbox[2] < b.bbox[0] - g1 or                                 o.bbox[1] > b.bbox[3] + g1 or o.bbox[3] < b.bbox[1] - g1:
++                            continue
++                        ring = o.ring.tolist()
++                        # a corner of one within 1 m of the other's outline (or inside it)
++                        if any(geo.point_in_poly(x, y, b.ring.tolist()) for x, y in ring[:12]) or \
++                                _ring_gap(b.ring, o.ring) < 1.0 * upm:
++                            out.add(id(b))
++                            break
++                    if id(b) in out:
++                        break
++                if id(b) in out:
++                    break
++        return out
++
++    def _old_quarter(self, brects):
++        """(04/12/2026, night) The ids of the buildings in an old quarter: of the buildings within 150 m at least a
++        quarter of an irregular shape (a medieval or 19th-century street block) - a housing estate's slabs are
++        rectangles, so its sections, wall to wall as they stand, stay blocks of flats."""
++        upm = self.grid.upm
++        cell = 150.0 * upm
++        tally = {}
++        for b, (cx, cy, L, W, th) in brects:
++            k = (int(b.cx // cell), int(b.cy // cell))
++            t = tally.setdefault(k, [0, 0])
++            t[0] += 1
++            t[1] += b.area < 0.82 * L * W
++        out = set()
++        for b, mr in brects:
++            gx, gy = int(b.cx // cell), int(b.cy // cell)
++            n = irr = 0
++            for kx in (gx - 1, gx, gx + 1):
++                for ky in (gy - 1, gy, gy + 1):
++                    t = tally.get((kx, ky))
++                    if t:
++                        n += t[0]
++                        irr += t[1]
++            if n >= 6 and irr >= 0.25 * n:
++                out.add(id(b))
++        return out
++
+     def _merge_sections(self, brects):
+         """A block of flats is often mapped one entrance (section) at a time: sections that stand wall to wall in one
+         line, 9-17 m deep, become one block (a panelak) - instead of a row of little houses."""
+         upm = self.grid.upm
+         self.panel_ids = set()                  # sections of a stepped block: each one a block of flats of its own
++        # (04/12/2026, night) only near-rectangular sections: an old town's houses (irregular, wall to wall) are no panel
++        # block's entrances
+         cand = [i for i, (b, (cx, cy, L, W, th)) in enumerate(brects)
+-                if 8.5 <= min(L, W) / upm <= 17.5 and 90 <= b.area / upm ** 2 <= 900]
++                if 8.5 <= min(L, W) / upm <= 17.5 and 90 <= b.area / upm ** 2 <= 900 and b.area >= 0.88 * L * W]
+         if len(cand) < 2:
+             return brects
+         par = {i: i for i in cand}
+@@ -604,6 +721,13 @@ class _Region:
+             if W > L:
+                 L, W, th = W, L, th + math.pi / 2
+             area = sum(brects[i][0].area for i in g)
++            # a panel block's sections are alike (one entrance each); an old street's houses differ in size and height
++            areas = [brects[i][0].area for i in g]
++            mean = sum(areas) / len(areas)
++            spread = math.sqrt(sum((a - mean) ** 2 for a in areas) / len(areas)) / max(mean, 1e-6)
++            hs = [brects[i][0].height_m for i in g if brects[i][0].height_m > 0]
++            if self.gen.style == 'eu' and (spread > 0.55 or (len(hs) >= 2 and max(hs) - min(hs) > 7.0)):
++                continue
+             if not (9.0 <= W / upm <= 17.5 and L / upm >= 25.0 and area / (L * W) >= 0.7):
+                 # not one straight block: a stepped one (sections set off from each other) when there are 3+ of
+                 # them or they make 400 m2 - each section then stands as its own piece of a block of flats
+@@ -693,6 +817,52 @@ class _Region:
+                     k = k1 + 1
+         self.data.roads = list(self.data.roads) + made
+ 
++    def _dry_roads(self):
++        """(04/12/2026) A road out in the water without a bridge (a path along a weir, a footbridge not tagged as one,
++        a road through a badly drawn river): cut away where it runs over open water. Its level bed kept the ground
++        dry just above the surface - a straight strip of land across the river (Prague's Vltava, Poltar).
++        The water's edge (2 cells in) keeps its roads: a quay or a bank road stays where the polygon is coarse."""
++        if not self.data.water or not self.data.roads:
++            return
++        wm = self.raster([a.rings for a in self.data.water], vertices=True)
++        open_w = wm.copy()
++        for _ in range(2):                                            # 2 cells in from every shore
++            e = open_w.copy()
++            e[1:, :] &= open_w[:-1, :]; e[:-1, :] &= open_w[1:, :]
++            e[:, 1:] &= open_w[:, :-1]; e[:, :-1] &= open_w[:, 1:]
++            e[0, :] = e[-1, :] = False; e[:, 0] = e[:, -1] = False
++            open_w = e
++        if not open_w.any():
++            return
++        upm, rw, rh = self.grid.upm, self.rw, self.rh
++        kept, cut = [], 0
++        for r in self.data.roads:
++            if r.bridge:
++                kept.append(r)
++                continue
++            p = _densify(r.pts, CELL_UNITS)
++            i = np.clip(np.round(self.fx(p[:, 0])).astype(int), 0, rw - 1)
++            j = np.clip(np.round(self.fy(p[:, 1])).astype(int), 0, rh - 1)
++            wet = open_w[j, i]
++            if not wet.any():
++                kept.append(r)
++                continue
++            cut += 1
++            k = 0
++            while k < len(p):
++                if wet[k]:
++                    k += 1
++                    continue
++                k1 = k
++                while k1 + 1 < len(p) and not wet[k1 + 1]:
++                    k1 += 1
++                piece = p[k:k1 + 1]
++                if len(piece) >= 2 and _length(piece) >= 4.0 * upm:
++                    kept.append(worlddata.Road(r.kind, piece, False, upm))
++                k = k1 + 1
++        if cut:
++            self.data.roads = kept
++
+     # ---- roads: a level bed across the road, following the smoothed terrain along it
+     def _roads(self):
+         rw, rh = self.rw, self.rh
+@@ -791,6 +961,9 @@ class _Region:
+         if not wm.any():
+             return
+         level = np.full((rh, rw), np.nan)
++        # (04/12/2026) a river is one sheet of water: only lakes, ponds and reservoirs get a level of their own
++        rivers = [a.rings for a in self.water_areas if a.kind in ('river', 'canal', 'riverbank', 'stream')]
++        river_m = self.raster(rivers, vertices=True) if rivers else None
+         for ccy in range(self.gj0 // n, (self.gj0 + rh - 1) // n + 1):
+             for ccx in range(self.gi0 // n, (self.gi0 + rw - 1) // n + 1):
+                 a0, b0 = ccx * n - self.gi0, ccy * n - self.gj0           # the chunk's first vertex in the region
+@@ -811,16 +984,20 @@ class _Region:
+                 grp = np.zeros(e.shape, np.int32)
+                 for gi, lv in enumerate(levels):                   # ascending: the highest level a cell reaches
+                     grp[e >= lv - 1.0] = gi
+-                lv_cells = np.asarray(levels)[grp]
++                if river_m is not None:
++                    grp[river_m[j0:j1, i0:i1]] = 0
++                # (04/12/2026) ONE level per 8 x 8 block (the rectangles' unit), and a higher level only for a big
++                # piece of water: over a river the elevation data wanders 2-3 m, and single blocks lifted to the
++                # next level stood as a mosaic of raised surfaces whose edges crossed the river as straight strips
++                bg = _block_levels(cm, grp, len(levels), (j0 - b0, i0 - a0), n // 8)
++                jj, ii = np.nonzero(cm)
++                cg = bg[(jj + j0 - b0) // 8, (ii + i0 - a0) // 8]
+                 sub = level[j0:j1, i0:i1]
+-                sub[cm] = lv_cells[cm]
++                sub[jj, ii] = np.asarray(levels)[cg]
+                 for gi, lv in enumerate(levels):
+-                    m = cm & (grp == gi)
+-                    if not m.any():
++                    blocks = bg == gi
++                    if not blocks.any():
+                         continue
+-                    blocks = np.zeros((n // 8, n // 8), bool)
+-                    jj, ii = np.nonzero(m)
+-                    blocks[(jj + j0 - b0) // 8, (ii + i0 - a0) // 8] = True
+                     for bx0, by0, bx1, by1 in _block_rects(blocks):
+                         # vertices of the blocks plus the first vertex of the next block: no gap at a chunk edge
+                         self.water_rects.setdefault((ccx, ccy), []).append(
+@@ -1312,6 +1489,7 @@ class _Region:
+         self._park_marks()
+         self._pitch_marks()
+         self._rail_props()
++        self._tunnel_portals()
+         self._site_fences()
+         self._fuel_points()
+ 
+@@ -1546,6 +1724,37 @@ class _Region:
+             circle.append((r * math.cos(math.tau - 2.0 / r), r * math.sin(math.tau - 2.0 / r)))
+             line(*circle)
+ 
++    def _tunnel_portals(self):
++        """(04/12/2026) A portal (the game's TrainTunnel: a rock face with the mouth) where a railway or a road goes
++        into a tunnel: at each end of a tunnel line that meets an open track of its own sort, the mouth towards the
++        open track, the rock over the tunnel. The tunnel itself is not drawn (a train or a unit stops at the mouth)."""
++        upm = self.grid.upm
++        rails = ('rail', 'rail_side')
++        tun = [q for q in getattr(self.data, 'tunnels', ())
++               if len(q.pts) >= 2 and (q.kind in rails or (q.width >= 5.0 * upm and q.kind != 'service'))]
++        if not tun:
++            return
++        ends = {}                                                   # open ends on a 4 m grid -> rail?
++        for r in self.roads:
++            for e in (r.pts[0], r.pts[-1]):
++                ends.setdefault((int(e[0] // (4 * upm)), int(e[1] // (4 * upm))), set()).add(r.kind in rails)
++        placed = []
++        for q in tun:
++            rail = q.kind in rails
++            p = _densify(q.pts, 4.0 * upm)
++            for e, inner in ((p[0], p[min(len(p) - 1, 4)]), (p[-1], p[max(0, len(p) - 5)])):
++                kx, ky = int(e[0] // (4 * upm)), int(e[1] // (4 * upm))
++                if not any(rail in ends.get((kx + a, ky + b), ()) for a in (-1, 0, 1) for b in (-1, 0, 1)):
++                    continue                                        # cut at a tile's edge, or a tunnel in a tunnel
++                if any((x - e[0]) ** 2 + (y - e[1]) ** 2 < (25.0 * upm) ** 2 for x, y in placed):
++                    continue                                        # tracks side by side: one portal
++                dx, dy = float(inner[0] - e[0]), float(inner[1] - e[1])
++                if dx * dx + dy * dy < 1e-6:
++                    continue
++                placed.append((float(e[0]), float(e[1])))
++                # the model's mouth faces +x, its rock lies along -x: -x into the tunnel
++                self.spots.append(('TrainTunnel', float(e[0]), float(e[1]), math.atan2(-dy, -dx), 9, 30.0, True))
++
+     def _rail_props(self):
+         """Level crossings (a gate on the right of each approach of a paved road, a crossbuck beside it; a track gets
+         the crossbuck only) and goods wagons standing on about half of the sidings."""
+@@ -1844,7 +2053,8 @@ class _Region:
+             if b.bbox[0] <= px <= b.bbox[2] and b.bbox[1] <= py <= b.bbox[3] and \
+                     geo.point_in_poly(px, py, b.ring.tolist()):
+                 if flats and kind not in ('civic', 'church', 'hospital', 'fuel'):
+-                    return 'apt'                            # a pub or a shop on the ground floor of a block of flats
++                    # a pub or a shop on the ground floor of a block of flats - or of an old town house (04/12/2026)
++                    return 'oldtown' if self._old_town(b, L, W) else 'apt'
+                 return kind                                 # ('fuel': a petrol station, see _gas_station)
+         ci, cj = int(self.fx(b.cx)), int(self.fy(b.cy))
+         ctx = None
+@@ -1866,6 +2076,12 @@ class _Region:
+             return 'shed'
+         if ctx in ('civic', 'hospital') and area_m2 > 200:
+             return ctx
++        # (04/12/2026, night) AN OLD TOWN's house: wall to wall with its neighbours or of an irregular shape, at most
++        # ~7 floors - a European town house, not a panel block (a city's historic centre was all panel blocks)
++        if self._old_town(b, L, W):
++            return 'oldtown'
++        if b.height_m >= 50.0 and self.gen.style_models.get('tower'):
++            return 'tower'                                  # (04/12/2026, night) a high-rise: an office tower
+         # a block of flats (the map generator's rule): 4+ floors, or a big deep footprint
+         if flats and ctx != 'farm':
+             return 'apt'
+@@ -1958,6 +2174,18 @@ class _Region:
+             along = math.atan2(dk[1], dk[0])
+             self.spots.append((name, float(x), float(y), along if mx >= my else along + math.pi / 2, 1, 60.0, True))
+ 
++    def _old_town(self, b, L, W):
++        if self.gen.style != 'eu' or not self.gen.style_models.get('oldtown'):
++            return False
++        upm = self.grid.upm
++        area_m2, Lm = b.area / upm ** 2, max(L, W) / upm
++        if not (60 <= area_m2 <= 3000 and Lm <= 90 and (b.height_m == 0 or 6.0 <= b.height_m <= 36.0)):
++            return False
++        irregular = b.area < 0.82 * L * W
++        if id(b) not in getattr(self, 'old_quarter', ()):
++            return False
++        return id(b) in getattr(self, 'attached', ()) or irregular
++
+     def _flats_shape(self, b, L, W):
+         """The shape of a block of flats: 4+ floors, or a big deep footprint (the map generator's rule), or long and
+         deep (a house is seldom 24 m long)."""
+@@ -1990,7 +2218,8 @@ class _Region:
+                 if ml > (L * 1.45 + 6) * loose or mw > (W * 1.6 + 6) * loose:
+                     continue                                         # never a model far bigger than the plot
+                 score = abs(math.log(ml / L)) + abs(math.log(mw / W)) + \
+-                    ((seed >> (k % 16)) & 7) * (0.07 if dense else 0.02)  # a big city: more variety than fit
++                    ((seed >> (k % 16)) & 7) * (0.13 if c == 'oldtown' else 0.07 if dense else 0.02)  # a big city / an
++                # old street: more variety than fit (04/12/2026: one stone house stood in every second plot)
+                 if best is None or score < best[0]:
+                     best = (score, name, mx, my)
+             if best is not None:
+@@ -2058,10 +2287,15 @@ class _Region:
+                 continue
+             if cls == 'fuel':
+                 cls = 'shop'
++            urban = self.gen.data.is_urban(float(b.cx), float(b.cy))
++            if cls == 'shed' and urban:
++                continue                                              # (04/12/2026, night) no outhouse in Manhattan
+             pick = self._pick_model(cls, L, W, seed, dense=getattr(b, 'dense', False))
+             if pick is None:
+                 continue
+             name, mx, my = pick
++            if urban and name in self.gen.style_models.get('shed', ()) and cls not in ('house', 'farm'):
++                continue                                              # ... nor as the last resort for a high-rise
+             ml, mw = max(mx, my), min(mx, my)
+             # a statue in front of a church; a car beside one house in four, a van at one shop in six
+             spots = self.__dict__.setdefault('_yard_spots', {}).setdefault((ox, oy), [])
+@@ -2113,7 +2347,14 @@ class _Region:
+                     x, y = cx + u * c - v * s, cy + u * s + v * c
+                     z = float(self._z_at(np.array([x]), np.array([y]))[0])
+                     oid = (base_id << 8) | ((a * 4 + bb) & 0xFF)
+-                    out.append((sid(name), KIND_BUILDING, 0, x - ox, y - oy, z, ang % math.tau, 1.0,
++                    pname, pang = name, ang
++                    if cls == 'oldtown' and nl * nw > 1:
++                        # a row of old houses: each its own (04/12/2026, night) - not one house copied down the street
++                        p2 = self._pick_model(cls, L / nl, W / nw, hash2(int(x), int(y), 61), dense=True)
++                        if p2 is not None:
++                            pname = p2[0]
++                            pang = (th if p2[1] >= p2[2] else th + math.pi / 2) + (math.pi if seed & 1 else 0.0)
++                    out.append((sid(pname), KIND_BUILDING, 0, x - ox, y - oy, z, pang % math.tau, 1.0,
+                                 oid & 0xFFFFFFFFFFFFFFFF))
+         return out
+ 
+@@ -2188,6 +2429,13 @@ class _Region:
+         # what the region laid out (car park bays, pitches, level crossings, wagons): placed where they fall
+         for name, x, y, ang, salt, gap, road_ok in getattr(self, 'spots', ()):
+             if ox <= x < ox + size and oy <= y < oy + size:
++                if name == 'TrainTunnel':                     # (04/12/2026) a portal stands in its hillside, always
++                    if gen.models.has_object(name):
++                        ix, iy = int(round(x)), int(round(y))
++                        z = float(self._z_at(np.array([x]), np.array([y]))[0])
++                        oid = (3 << 60) | ((salt & 0xF) << 52) | ((ix & 0x3FFFFFF) << 26) | (iy & 0x3FFFFFF)
++                        out.append((sid(name), KIND_PROP, 0, x - ox, y - oy, z, ang % math.tau, 1.0, oid))
++                    continue
+                 names = P.get(name)
+                 if names is None:
+                     names = [name] if gen.models.has_object(name) else []

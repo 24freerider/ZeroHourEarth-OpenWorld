@@ -1,0 +1,40 @@
+# Graphify: index only source code. Everything below is built, downloaded, vendored or data.
+graphify-out/
+
+# build outputs and packages
+game/
+dist/
+cache/
+logs/
+engine/build*/
+**/build/Release/
+**/build/Debug/
+port/patches/
+
+# downloaded / vendored third-party code
+tools/vcpkg/
+engine/references/
+**/.venv/
+**/__pycache__/
+**/node_modules/
+
+# assets, textures, maps and other game data
+gamedata/
+engine/assets/
+engine/resources/
+*.tga
+*.dds
+*.png
+*.jpg
+*.bmp
+*.w3d
+*.wav
+*.mp3
+*.big
+*.map
+*.zip
+*.exe
+*.dll
+*.lib
+*.pdb
+*.obj

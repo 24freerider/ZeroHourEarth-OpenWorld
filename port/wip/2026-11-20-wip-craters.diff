@@ -1,0 +1,510 @@
+﻿diff --git a/Core/GameEngineDevice/Source/W3DDevice/GameClient/GXWorldStream.cpp b/Core/GameEngineDevice/Source/W3DDevice/GameClient/GXWorldStream.cpp
+index fed58a0..9b385eb 100644
+--- a/Core/GameEngineDevice/Source/W3DDevice/GameClient/GXWorldStream.cpp
++++ b/Core/GameEngineDevice/Source/W3DDevice/GameClient/GXWorldStream.cpp
+@@ -91,7 +91,9 @@
+ #include "GameLogic/Module/BodyModule.h"
+ #include "GameLogic/Module/CreateModule.h"
+ #include "GameLogic/Module/NeutronMissileSlowDeathUpdate.h"
++#include "GameLogic/Module/NeutronMissileUpdate.h"
+ #include "GameLogic/Object.h"
++#include "GameLogic/Weapon.h"
+ #include "GameLogic/ObjectIter.h"
+ #include "GameLogic/PartitionManager.h"
+ #include "GameLogic/PolygonTrigger.h"
+@@ -554,6 +556,7 @@ public:
+ 
+ 	virtual void onMapLoaded() override;
+ 	virtual void logicUpdate() override;
++	void logicUpdateBody();
+ 	virtual void onGameEnded() override;
+ 	virtual Bool isActive() const override { return m_active; }
+ 	virtual void drawOverlay() override;
+@@ -724,10 +727,18 @@ private:
+ 	std::vector<ParkedUnit> m_parkedUnits;
+ 	// NUKE CRATERS: where a nuke went off (world units from the grid's origin), for the rest of the run. Dug into the
+ 	// chunks' own heights and ground (applyTerrain), so a chunk that comes again - from memory or the server - has it too.
+-	struct Crater { double ax, ay; Real radius, depth; };
++	// pit: an ordinary explosion's pit - only the ground's height, no burnt zones, nothing cleared (addSmallCrater)
++	struct Crater { double ax, ay; Real radius, depth; Bool pit; };
+ 	std::vector<Crater> m_craters;
+ 	static void nukeDetonated(const Coord3D *groundPos, Real blastRadius);	///< g_gxNukeDetonated
+-	void addCrater(const Coord3D &pos, Real blastRadius);
++	void addCrater(const Coord3D &pos, Real blastRadius, Real craterRadius = 0.0f);
++	// EXPLOSION CRATERS: every area detonation on the ground (g_gxExplosion, Weapon.cpp) queues a pit sized by its
++	// radius and damage; a few are dug per logic frame (processBlasts), each rewriting only its own cells
++	struct Blast { Coord3D pos; Real radius; };
++	std::vector<Blast> m_blasts;
++	static void explosion(const Coord3D *pos, Real radius, Real damage, DamageType type, Bool fromProjectile, const char *name);	///< g_gxExplosion
++	void processBlasts();
++	void addSmallCrater(const Coord3D &pos, Real radius);
+ 	void craterChunk(Chunk *c);						///< the craters this chunk has not had yet, into its heights and ground
+ 	static void craterPhases(const Crater &k, Real phase[3]);	///< its edge noise's phases (the same for every chunk)
+ 	void addCraterScorches(const Crater &k);	///< its black, at its place in the window now
+@@ -757,6 +768,12 @@ private:
+ 	Int m_roadPieces = 0, m_roadSegments = 0;
+ 	double m_lastRoadMs = 0.0;
+ 	double m_lastVisualMs = 0.0, m_lastPathMs = 0.0, m_lastRoadPrepMs = 0.0;
++	// ZHE_FPSLOG: where the last logic frame's time went (ms), for the [ZHEHITCH] line of a slow frame
++	struct FrameCost { double total, pump, late, ring, bridges, terrain, roads, trees, radar, rest; Int lateChunks; Bool paths; };
++	FrameCost m_cost = {};
++	FrameCost m_worstCost = {};			// the slowest logic frame since the last drawn frame
++	double m_logicMsSinceDraw = 0.0;	// all of World Exploration's logic since the last drawn frame
++	Int m_logicFramesSinceDraw = 0;
+ 	double m_roadDue = 0.0;								///< a rebuild of the roads is wanted at this time (after a shift: soon, not now)
+ 	std::string m_bridgeSignature;				///< the bridges standing now, so an unchanged set is not rebuilt
+ 	Int m_bridges = 0, m_bridgeCandidates = 0;
+@@ -1405,6 +1422,7 @@ void GXWorldStream::nukeDetonated(const Coord3D *groundPos, Real blastRadius)
+ Bool GXWorldStream::insideCrater(double ax, double ay) const
+ {
+ 	for (size_t k = 0; k < m_craters.size(); ++k) {
++		if (m_craters[k].pit) continue;		// a pit clears nothing
+ 		const double dx = ax - m_craters[k].ax, dy = ay - m_craters[k].ay, r = m_craters[k].radius * kCraterClear;
+ 		if (dx * dx + dy * dy < r * r) return TRUE;
+ 	}
+@@ -1439,7 +1457,7 @@ void GXWorldStream::craterChunk(Chunk *c)
+ 	const Bool hasGround = c->ground.size() >= (size_t)n * n;
+ 	for (size_t k = c->cratersDone; k < m_craters.size(); ++k) {
+ 		const Crater &cr = m_craters[k];
+-		const double reach = cr.radius * kCraterGroundReach;
++		const double reach = cr.radius * (cr.pit ? kCraterRim : kCraterGroundReach);
+ 		if (cr.ax + reach < cx0 || cr.ax - reach > cx0 + cu || cr.ay + reach < cy0 || cr.ay - reach > cy0 + cu) continue;
+ 		Real phase[3];
+ 		craterPhases(cr, phase);
+@@ -1457,7 +1475,7 @@ void GXWorldStream::craterChunk(Chunk *c)
+ 						z += cr.depth * 0.15f * sinf((r - 1.0f) / (kCraterRim - 1.0f) * 3.14159265f);
+ 					}
+ 				}
+-				if (!hasGround) continue;
++				if (!hasGround || cr.pit) continue;		// a pit keeps its ground (the game's own scorch mark darkens it)
+ 				const Real a = (Real)atan2(dy, dx);
+ 				const Real re = r / (1.0f + 0.10f * sinf(3.0f * a + phase[0]) + 0.07f * sinf(7.0f * a + phase[1]) +
+ 					0.05f * sinf(13.0f * a + phase[2]));
+@@ -1518,10 +1536,12 @@ void GXWorldStream::redrawCraterScorches()
+ {
+ 	if (m_craters.empty() || TheTerrainRenderObject == nullptr) return;
+ 	TheTerrainRenderObject->clearAllScorches();		// they stay where they were drawn: a shift would leave them behind
+-	for (size_t k = 0; k < m_craters.size(); ++k) addCraterScorches(m_craters[k]);
++	for (size_t k = 0; k < m_craters.size(); ++k) {
++		if (!m_craters[k].pit) addCraterScorches(m_craters[k]);
++	}
+ }
+ 
+-void GXWorldStream::addCrater(const Coord3D &pos, Real blastRadius)
++void GXWorldStream::addCrater(const Coord3D &pos, Real blastRadius, Real craterRadius)
+ {
+ 	WorldHeightMap *map = TheTerrainVisual != nullptr ? TheTerrainVisual->getLogicHeightMap() : nullptr;
+ 	if (map == nullptr) return;
+@@ -1529,8 +1549,13 @@ void GXWorldStream::addCrater(const Coord3D &pos, Real blastRadius)
+ 	Crater k;
+ 	k.ax = pos.x + m_winCx * cu;
+ 	k.ay = pos.y + m_winCy * cu;
+-	k.radius = blastRadius * kCraterShare > 80.0f ? blastRadius * kCraterShare : 80.0f;
++	if (craterRadius > 0.0f) {
++		k.radius = craterRadius;			// a big explosion's crater, sized by processBlasts
++	} else {
++		k.radius = blastRadius * kCraterShare > 80.0f ? blastRadius * kCraterShare : 80.0f;
++	}
+ 	k.depth = k.radius * 0.25f;
++	k.pit = FALSE;
+ 	m_craters.push_back(k);
+ 	// the chunks of the window under it are written again (applyTerrain digs it in first), out to its scorched grass
+ 	const double reach = k.radius * kCraterGroundReach;
+@@ -1599,6 +1624,150 @@ void GXWorldStream::addCrater(const Coord3D &pos, Real blastRadius)
+ 		k.depth, written, props);
+ }
+ 
++// ------------------------------------------------------------------------------------------------ explosion craters
++// Every area detonation on the ground leaves a pit sized by its strength: radius = the blast's primary radius x
++// kBlastShare x sqrt(damage / 100), as deep as kPitDepth of it, cos² walls (at most ~17 degrees: never a cliff, so
++// the pathfinder keeps its cells and only forgets their cached heights). Smaller than kBlastMinPit: the game's own
++// scorch mark only. From kBlastBigPit up: a crater like the nuke's (burnt ground, roads and props cleared).
++static const Real kBlastShare = 0.25f;			///< pit radius = blast radius x this x sqrt(damage / kBlastDamageRef)
++static const Real kBlastDamageRef = 150.0f;
++static const Real kBlastMinPit = 8.0f;			///< world units (2 m): below this, the game's scorch mark only
++static const Real kBlastMaxPit = 90.0f;			///< world units (22 m): the strongest ordinary bomb
++static const Real kBlastBigPit = 80.0f;			///< world units (20 m): from here on the nuke's crater (burnt ground)
++static const Real kPitDepth = 0.2f;
++static const Int kBlastsPerFrame = 6;				///< pits dug per logic frame (a barrage spreads over a few frames)
++static const Int kBlastQueueMax = 400;			///< more waiting than this: the oldest are dropped
++
++void GXWorldStream::explosion(const Coord3D *pos, Real radius, Real damage, DamageType type, Bool fromProjectile, const char *name)
++{
++	GXWorldStream *self = static_cast<GXWorldStream *>(TheWorldStream);
++	if (self == nullptr || !self->m_active || pos == nullptr || TheTerrainLogic == nullptr) return;
++	// only ammunition going off: a shell, bomb, rocket or grenade hitting, or a mine - never the "death weapon" of a
++	// fence, car, barrel, tree or wreck a dozer knocks over (they fire one when destroyed, often with a wide radius)
++	if (!fromProjectile && type != DAMAGE_LAND_MINE) return;
++	// only what blows up: shells, bombs, rockets, missiles, mines - not bullets, fire, poison, radiation, beams
++	switch (type) {
++		case DAMAGE_EXPLOSION: case DAMAGE_ARMOR_PIERCING: case DAMAGE_INFANTRY_MISSILE: case DAMAGE_AURORA_BOMB:
++		case DAMAGE_LAND_MINE: case DAMAGE_JET_MISSILES: case DAMAGE_STEALTHJET_MISSILES:
++			break;
++		default:
++			return;
++	}
++	// on the ground, not in the air (an air burst, a plane hit)
++	if (pos->z - TheTerrainLogic->getGroundHeight(pos->x, pos->y) > 20.0f) return;
++	Real pit = radius * kBlastShare * sqrtf(damage > 0.0f ? damage / kBlastDamageRef : 0.0f);
++	if (pit < kBlastMinPit) return;
++	if (pit > kBlastMaxPit) pit = kBlastMaxPit;
++	wsLog("blast %s: radius %.0f, damage %.0f -> pit %.0f at %.0f,%.0f", name != nullptr ? name : "?", radius, damage,
++		pit, pos->x, pos->y);
++	if ((Int)self->m_blasts.size() >= kBlastQueueMax) self->m_blasts.erase(self->m_blasts.begin());
++	Blast b;
++	b.pos = *pos;
++	b.radius = pit;
++	self->m_blasts.push_back(b);
++}
++
++void GXWorldStream::processBlasts()
++{
++	// ZHE_TESTBLAST=1 (developer test): a blast every 2 s near the camera, sizes cycling from a grenade to a big bomb
++	static const Bool s_testBlast = getenv("ZHE_TESTBLAST") != nullptr && getenv("ZHE_TESTBLAST")[0] == '1';
++	if (s_testBlast && TheTacticalView != nullptr && TheGameLogic->getFrame() % 60 == 0 && TheGameLogic->getFrame() > 300) {
++		static Int s_n = 0;
++		static const Real sizes[] = { 12.0f, 25.0f, 40.0f, 60.0f, 100.0f };
++		Coord3D p = TheTacticalView->getPosition();
++		p.x += 120.0f * cosf(s_n * 2.4f);
++		p.y += 120.0f * sinf(s_n * 2.4f);
++		p.z = TheTerrainLogic->getGroundHeight(p.x, p.y);
++		Blast b;
++		b.pos = p;
++		b.radius = sizes[s_n % 5];
++		m_blasts.push_back(b);
++		wsLog("test blast %d: pit radius %.0f at %.0f,%.0f", s_n, b.radius, p.x, p.y);
++		++s_n;
++	}
++	if (m_blasts.empty()) return;
++	const double t0 = wsNow();
++	const Int queued = (Int)m_blasts.size();
++	const Int count = (Int)m_blasts.size() < kBlastsPerFrame ? (Int)m_blasts.size() : kBlastsPerFrame;
++	for (Int i = 0; i < count; ++i) {
++		const Blast &b = m_blasts[i];
++		if (b.radius >= kBlastBigPit) {
++			addCrater(b.pos, 0.0f, b.radius);
++		} else {
++			addSmallCrater(b.pos, b.radius);
++		}
++	}
++	m_blasts.erase(m_blasts.begin(), m_blasts.begin() + count);
++	static const Bool s_fpsLog = getenv("ZHE_FPSLOG") != nullptr && getenv("ZHE_FPSLOG")[0] == '1';
++	if (s_fpsLog) {
++		fprintf(stderr, "[ZHEBLAST] dug %d of %d queued, %.2f ms, craters %d\n", count, queued, (wsNow() - t0) * 1000.0,
++			(Int)m_craters.size());
++	}
++}
++
++void GXWorldStream::addSmallCrater(const Coord3D &pos, Real radius)
++{
++	WorldHeightMap *map = TheTerrainVisual != nullptr ? TheTerrainVisual->getLogicHeightMap() : nullptr;
++	if (map == nullptr || TheTerrainRenderObject == nullptr) return;
++	const double cu = (double)m_n * MAP_XY_FACTOR;
++	Crater k;
++	k.ax = pos.x + m_winCx * cu;
++	k.ay = pos.y + m_winCy * cu;
++	k.radius = radius;
++	k.depth = radius * kPitDepth;
++	k.pit = TRUE;
++	m_craters.push_back(k);
++	// each chunk under it gets it into its own heights (craterChunk: kept for the way back); in the window, only the
++	// cells it reaches are written into the live map and redrawn - no chunk rewrite, no whole-terrain rebuild
++	const double reach = k.radius * kCraterRim;
++	for (std::map<ChunkKey, Chunk *>::iterator it = m_chunks.begin(); it != m_chunks.end(); ++it) {
++		Chunk *c = it->second;
++		const double cx0 = c->cx * cu, cy0 = c->cy * cu;
++		if (k.ax + reach < cx0 || k.ax - reach > cx0 + cu || k.ay + reach < cy0 || k.ay - reach > cy0 + cu) continue;
++		craterChunk(c);
++		if (!c->applied || !inWindow(c->cx, c->cy)) continue;
++		const Int n = c->n;
++		Int i0 = (Int)floor((k.ax - reach - cx0) / MAP_XY_FACTOR), i1 = (Int)ceil((k.ax + reach - cx0) / MAP_XY_FACTOR);
++		Int j0 = (Int)floor((k.ay - reach - cy0) / MAP_XY_FACTOR), j1 = (Int)ceil((k.ay + reach - cy0) / MAP_XY_FACTOR);
++		if (i0 < 0) i0 = 0;
++		if (j0 < 0) j0 = 0;
++		if (i1 > n - 1) i1 = n - 1;
++		if (j1 > n - 1) j1 = n - 1;
++		if (i0 > i1 || j0 > j1) continue;
++		const Int x0 = (c->cx - m_winCx) * m_n, y0 = (c->cy - m_winCy) * m_n;
++		for (Int j = j0; j <= j1; ++j) {
++			map->streamWriteHeights(x0 + i0, y0 + j, i1 - i0 + 1, 1, &c->heights[(size_t)j * n + i0]);
++		}
++		map->streamRecomputeCliffs(x0 + i0 - 1, y0 + j0 - 1, x0 + i1 + 1, y0 + j1 + 1);
++		// the drawn terrain: the cells join the dirty rectangles the next frame rebuilds (as a building's foundation)
++		for (Int j = j0; j <= j1; j += 2) {
++			for (Int i = i0; i <= i1; i += 2) {
++				TheTerrainRenderObject->terrainHeightChanged(x0 + i, y0 + j);
++			}
++		}
++		TheTerrainRenderObject->terrainHeightChanged(x0 + i1, y0 + j1);
++		if (TheAI != nullptr && TheAI->pathfinder() != nullptr) {
++			IRegion2D cells;
++			cells.lo.x = x0 + i0; cells.hi.x = x0 + i1;
++			cells.lo.y = y0 + j0; cells.hi.y = y0 + j1;
++			TheAI->pathfinder()->invalidateTerrainCache(&cells);
++		}
++	}
++	// what stands in the pit settles on its new floor (not aircraft, not what flies)
++	if (ThePartitionManager != nullptr) {
++		ObjectIterator *iter = ThePartitionManager->iterateObjectsInRange(&pos, (Real)reach, FROM_CENTER_2D, nullptr);
++		MemoryPoolObjectHolder hold(iter);
++		for (Object *obj = iter->first(); obj != nullptr; obj = iter->next()) {
++			if (obj->isKindOf(KINDOF_AIRCRAFT) || obj->isKindOf(KINDOF_PROJECTILE) || obj->isAirborneTarget()) continue;
++			if (obj->isKindOf(KINDOF_STRUCTURE)) continue;		// a building keeps its place (its foundation)
++			Coord3D p = *obj->getPosition();
++			p.z = TheTerrainLogic->getGroundHeight(p.x, p.y);
++			obj->setPosition(&p);
++		}
++	}
++	m_radarDirty = TRUE;
++}
++
+ /** WATER. Each chunk brings its water as rectangles at the level the elevation data measured there; the ground
+ inside a rectangle is either under water (the bed) or above it (the bank), so the shore is where the ground crosses the
+ level. Each rectangle is a water area (a polygon trigger) of the map, made again for the whole window whenever its
+@@ -1722,6 +1891,8 @@ void GXWorldStream::terrainChanged(Bool rebuildPaths)
+ 	if (m_waterDirty) rebuildWater();
+ 	const double t0 = wsNow();
+ 	if (TheTerrainRenderObject != nullptr) {
++		// a chunk or a few written into the window: rebuild only their cells next frame (a whole rebuild of the drawn
++		// terrain took ~0.3 s of one frame in the big window); a shift, or many chunks at once: all of it
+ 		TheTerrainRenderObject->streamTerrainChanged();
+ 	}
+ 	const double t1 = wsNow();
+@@ -2668,6 +2839,7 @@ void GXWorldStream::onMapLoaded()
+ 	}
+ 	m_active = TRUE;
+ 	g_gxNukeDetonated = &GXWorldStream::nukeDetonated;		// a nuke leaves a crater (addCrater)
++	g_gxExplosion = &GXWorldStream::explosion;				// every explosion on the ground leaves a pit (processBlasts)
+ 	m_state = STATE_RUNNING;
+ 	m_shifts = 0;
+ 	m_lastPositionFrame = 0;
+@@ -3214,6 +3386,8 @@ void GXWorldStream::onGameEnded()
+ 	zombieEnd();
+ 	clearWater();
+ 	g_gxNukeDetonated = nullptr;
++	g_gxExplosion = nullptr;
++	m_blasts.clear();
+ 	m_craters.clear();					// the chunks they were dug into go with dropChunks below
+ 	if (TheTacticalView != nullptr) {
+ 		TheTacticalView->setCameraAreaConstraintsEnabled(TRUE);
+@@ -3282,11 +3456,21 @@ void GXWorldStream::shiftWorld(Int dcx, Int dcy)
+ 			goals.push_back(std::make_pair(obj->getID(), *ai->getGoalPosition()));
+ 		}
+ 	}
++	static const NameKeyType s_nukeUpdate = NAMEKEY("NeutronMissileUpdate");
+ 	for (Object *obj = TheGameLogic->getFirstObject(); obj != nullptr; obj = obj->getNextObject()) {
+ 		Coord3D pos = *obj->getPosition();
+ 		pos.x -= dx;
+ 		pos.y -= dy;
+ 		obj->setPosition(&pos);
++		// a nuke in flight keeps its target in window units too: it would come down on another spot of the world
++		if (NeutronMissileUpdate *nuke = (NeutronMissileUpdate *)obj->findUpdateModule(s_nukeUpdate)) {
++			nuke->gxShiftTarget(dx, dy);
++		}
++	}
++	// explosions still waiting for their pit are window points too
++	for (size_t b = 0; b < m_blasts.size(); ++b) {
++		m_blasts[b].pos.x -= dx;
++		m_blasts[b].pos.y -= dy;
+ 	}
+ 	if (TheTacticalView != nullptr) {
+ 		TheTacticalView->setStreamLimit(nullptr);		// a jump by a chunk, not a step toward the edge; set again next frame
+@@ -3388,12 +3572,28 @@ void GXWorldStream::shiftWorld(Int dcx, Int dcy)
+ 
+ void GXWorldStream::logicUpdate()
+ {
++	const double w0 = wsNow();
++	logicUpdateBody();
++	const double whole = (wsNow() - w0) * 1000.0;
++	m_cost.rest = whole - m_cost.total;		// what came after the measured part (zombies, camera, driving)
++	m_cost.total = whole;
++	m_logicMsSinceDraw += whole;
++	++m_logicFramesSinceDraw;
++	if (whole > m_worstCost.total) m_worstCost = m_cost;
++}
++
++void GXWorldStream::logicUpdateBody()
++{
++	const double c0 = wsNow();
++	m_cost = FrameCost();
+ 	pump();
++	m_cost.pump = (wsNow() - c0) * 1000.0;
+ 	if (!m_active) return;
+ 	WorldHeightMap *map = TheTerrainVisual != nullptr ? TheTerrainVisual->getLogicHeightMap() : nullptr;
+ 	if (map == nullptr) return;
+ 	handleKeys();
+ 	driveWithKeys();
++	const double c1 = wsNow();
+ 
+ 	// chunks that arrived after their place came into the window (the big window: a few a frame, nearest the camera
+ 	// first - it fills in while the game runs)
+@@ -3422,7 +3622,9 @@ void GXWorldStream::logicUpdate()
+ 			}
+ 		}
+ 	}
++	processBlasts();		// explosion pits, a few a frame
+ 	const double now = wsNow();
++	m_cost.late = (now - c1) * 1000.0;
+ 	if (late) {
+ 		// a bridge may have come with the chunk; the pathfinder (a layer per bridge, the new ground's cells) is rebuilt
+ 		// a moment later, once for all the chunks coming now
+@@ -3430,11 +3632,15 @@ void GXWorldStream::logicUpdate()
+ 		if (!m_pathsDirty) m_pathsDue = now + (bigWindow() ? kPathDelay : 0.0);
+ 		m_pathsDirty = TRUE;
+ 	}
++	const double c2 = wsNow();
++	m_cost.bridges = (c2 - now) * 1000.0;
+ 	// the camera went to another chunk of the big window: the town, the roads, the trees and the bridges follow it
+ 	if (bigWindow()) {
+ 		Int fx, fy;
+ 		if (focusChunk(&fx, &fy) && (fx != m_focusCx || fy != m_focusCy)) {
++			const double r0 = wsNow();
+ 			updateObjectRing();
++			m_cost.ring = (wsNow() - r0) * 1000.0;
+ 			if (rebuildBridges(FALSE)) {
+ 				if (!m_pathsDirty) m_pathsDue = now;
+ 				m_pathsDirty = TRUE;
+@@ -3447,21 +3653,33 @@ void GXWorldStream::logicUpdate()
+ 	}
+ 	const Bool paths = m_pathsDirty && now >= m_pathsDue;
+ 	if (paths) m_pathsDirty = FALSE;
++	const double c3 = wsNow();
++	m_cost.bridges += (c3 - c2) * 1000.0 - m_cost.ring;
+ 	if (late || paths || m_terrainDirty) {
+ 		terrainChanged(paths);
+ 	}
++	const double c4 = wsNow();
++	m_cost.terrain = (c4 - c3) * 1000.0;
++	m_cost.paths = paths;
+ 	if (late) {
+ 		if (!m_roadsDirty) m_roadDue = m_lastRoadBuild + kRoadDebounce;
+ 		m_roadsDirty = TRUE;
+ 		m_radarDirty = TRUE;
+ 	}
+ 	if (m_roadsDirty && now >= m_roadDue) rebuildRoads();
++	const double c5 = wsNow();
++	m_cost.roads = (c5 - c4) * 1000.0;
+ 	if (late && !m_treesDirty) {
+ 		m_treesDirty = TRUE;
+ 		m_treesDue = now + kRoadDebounce;		// several chunks often come together
+ 	}
+ 	if (m_treesDirty && now >= m_treesDue) rebuildTrees();
++	const double c6 = wsNow();
++	m_cost.trees = (c6 - c5) * 1000.0;
+ 	if (m_radarDirty && now - m_lastRadar >= kRadarInterval) refreshRadar();
++	m_cost.radar = (wsNow() - c6) * 1000.0;
++	m_cost.lateChunks = late ? 1 : 0;
++	m_cost.total = (wsNow() - c0) * 1000.0;
+ 	if (now - m_lastRetry >= 1.0) {
+ 		m_lastRetry = now;
+ 		retryIncomplete();
+@@ -3713,11 +3931,23 @@ void GXWorldStream::drawOverlay()
+ 		static std::vector<double> s_ms;
+ 		const std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now();
+ 		if (s_last.time_since_epoch().count() != 0) {
+-			s_ms.push_back(std::chrono::duration<double, std::milli>(now - s_last).count());
++			const double frameMs = std::chrono::duration<double, std::milli>(now - s_last).count();
++			s_ms.push_back(frameMs);
++			// a slow frame: how much of it was World Exploration's logic, and which part of that
++			if (frameMs > 100.0) {
++				const FrameCost &w = m_worstCost;
++				fprintf(stderr, "[ZHEHITCH] frame=%.0f ms, logic %d frame(s) %.1f ms; worst: total %.1f pump %.1f late %.1f "
++					"ring %.1f bridges %.1f terrain %.1f%s roads %.1f (prep %.1f) trees %.1f radar %.1f rest %.1f\n",
++					frameMs, m_logicFramesSinceDraw, m_logicMsSinceDraw, w.total, w.pump, w.late, w.ring, w.bridges, w.terrain,
++					w.paths ? "(paths)" : "", w.roads, m_lastRoadPrepMs, w.trees, w.radar, w.rest);
++			}
+ 		} else {
+ 			s_secondStart = now;
+ 		}
+ 		s_last = now;
++		m_worstCost = FrameCost();
++		m_logicMsSinceDraw = 0.0;
++		m_logicFramesSinceDraw = 0;
+ 		if (now - s_secondStart >= std::chrono::seconds(1) && !s_ms.empty()) {
+ 			std::vector<double> sorted(s_ms);
+ 			std::sort(sorted.begin(), sorted.end());
+diff --git a/GeneralsMD/Code/GameEngine/Include/GameLogic/Module/NeutronMissileUpdate.h b/GeneralsMD/Code/GameEngine/Include/GameLogic/Module/NeutronMissileUpdate.h
+index 27332eb..aca64be 100644
+--- a/GeneralsMD/Code/GameEngine/Include/GameLogic/Module/NeutronMissileUpdate.h
++++ b/GeneralsMD/Code/GameEngine/Include/GameLogic/Module/NeutronMissileUpdate.h
+@@ -107,6 +107,11 @@ public:
+ 	virtual UpdateSleepTime update() override;
+ 	virtual void onDelete() override;
+ 
++	/// GeneralsX @feature ZeroHourEarth World Exploration slid the world by (dx, dy) under the missile
++	/// (GXWorldStream::shiftWorld moves the object itself): its target and the decal on the ground follow, so it
++	/// still comes down on the spot it was fired at.
++	void gxShiftTarget(Real dx, Real dy);
++
+ private:
+ 
+ 	MissileStateType m_state;						///< the behavior state of the missile
+diff --git a/GeneralsMD/Code/GameEngine/Include/GameLogic/Weapon.h b/GeneralsMD/Code/GameEngine/Include/GameLogic/Weapon.h
+index 99e474c..f83a838 100644
+--- a/GeneralsMD/Code/GameEngine/Include/GameLogic/Weapon.h
++++ b/GeneralsMD/Code/GameEngine/Include/GameLogic/Weapon.h
+@@ -47,6 +47,13 @@ class Weapon;
+ class WeaponTemplate;
+ class INI;
+ class ParticleSystemTemplate;
++
++/// GeneralsX @feature ZeroHourEarth 15/11/2026 World Exploration: every area-damage detonation (a weapon with a
++/// damage radius, at its impact point), so the streamed world can leave a crater sized by it. Set only while World
++/// Exploration runs (GXWorldStream); nullptr otherwise, and then nothing changes.
++/// fromProjectile: a shell, bomb, rocket or grenade detonating (not an object's death weapon); name: the weapon's.
++typedef void (*GXExplosionFn)(const Coord3D *pos, Real radius, Real damage, DamageType type, Bool fromProjectile, const char *name);
++extern GXExplosionFn g_gxExplosion;
+ enum NameKeyType CPP_11(: Int);
+ 
+ //-------------------------------------------------------------------------------------------------
+diff --git a/GeneralsMD/Code/GameEngine/Source/GameLogic/Object/Update/NeutronMissileUpdate.cpp b/GeneralsMD/Code/GameEngine/Source/GameLogic/Object/Update/NeutronMissileUpdate.cpp
+index c15aaef..bf52abf 100644
+--- a/GeneralsMD/Code/GameEngine/Source/GameLogic/Object/Update/NeutronMissileUpdate.cpp
++++ b/GeneralsMD/Code/GameEngine/Source/GameLogic/Object/Update/NeutronMissileUpdate.cpp
+@@ -465,6 +465,22 @@ void NeutronMissileUpdate::onDie( const DamageInfo *damageInfo )
+ 	m_deliveryDecal.clear();
+ }
+ 
++//-------------------------------------------------------------------------------------------------
++void NeutronMissileUpdate::gxShiftTarget(Real dx, Real dy)
++{
++	m_targetPos.x -= dx;
++	m_targetPos.y -= dy;
++	m_intermedPos.x -= dx;
++	m_intermedPos.y -= dy;
++	// the delivery circle on the ground was laid at launch: lay it again where the target is now
++	if (m_isLaunched && m_state != DEAD)
++	{
++		m_deliveryDecal.clear();
++		getNeutronMissileUpdateModuleData()->m_deliveryDecalTemplate.createRadiusDecal(m_targetPos,
++			getNeutronMissileUpdateModuleData()->m_deliveryDecalRadius, getObject()->getControllingPlayer(), m_deliveryDecal);
++	}
++}
++
+ //-------------------------------------------------------------------------------------------------
+ void NeutronMissileUpdate::detonate()
+ {
+diff --git a/GeneralsMD/Code/GameEngine/Source/GameLogic/Object/Weapon.cpp b/GeneralsMD/Code/GameEngine/Source/GameLogic/Object/Weapon.cpp
+index d77f372..3d80a14 100644
+--- a/GeneralsMD/Code/GameEngine/Source/GameLogic/Object/Weapon.cpp
++++ b/GeneralsMD/Code/GameEngine/Source/GameLogic/Object/Weapon.cpp
+@@ -1356,6 +1356,8 @@ void WeaponTemplate::processHistoricDamage(const Object* source, const Coord3D*
+ }
+ #endif
+ 
++GXExplosionFn g_gxExplosion = nullptr;		// GeneralsX @feature ZeroHourEarth (Weapon.h)
++
+ //-------------------------------------------------------------------------------------------------
+ void WeaponTemplate::dealDamageInternal(ObjectID sourceID, ObjectID victimID, const Coord3D *pos, const WeaponBonus& bonus, Bool isProjectileDetonation) const
+ {
+@@ -1397,6 +1399,10 @@ void WeaponTemplate::dealDamageInternal(ObjectID sourceID, ObjectID victimID, co
+ 
+ 		Real primaryRadiusSqr = sqr(primaryRadius);
+ 		Real radius = max(primaryRadius, secondaryRadius);
++		// GeneralsX @feature ZeroHourEarth: an area detonation; World Exploration may dig a crater for it (Weapon.h)
++		if (g_gxExplosion != nullptr && radius > 0.0f && pos != nullptr)
++			g_gxExplosion(pos, primaryRadius > 0.0f ? primaryRadius : radius, max(primaryDamage, secondaryDamage), damageType,
++				getProjectileTemplate() != nullptr && isProjectileDetonation, getName().str());
+ 		if (radius > 0.0f)
+ 		{
+ 			iter = ThePartitionManager->iterateObjectsInRange(pos, radius, DAMAGE_RANGE_CALC_TYPE);
