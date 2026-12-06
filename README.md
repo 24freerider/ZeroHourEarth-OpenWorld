@@ -64,6 +64,7 @@ a Python set up on each PC, so on a copied folder no place could be built and th
 | The installer does not find Vanguard or Zero Hour | Pass `-VanguardDir` and `-ZHDir`, as above. |
 | The world stays empty or the map does not load | The world server is not running. Run `Play OpenWorld.cmd` from the mod folder, not Vanguard's own launcher. Check your internet for a new place. Run `Install.cmd` again to repair the install. |
 | The first load of a place is slow | This is normal: the data is downloaded and built once, then cached. |
+| Graphics glitch, black screen or crash at start | The mod uses Vanguard's native Vulkan renderer. Go back to the older one: in `game\userdata\Options.ini` set `GXRenderer = classic`. The very first start takes about 25 s longer while the shaders are prepared. |
 | Low FPS at a nuke | The nuke's smoke and fire are heavy by design. Lower the view range in the World Exploration settings. |
 
 ### Slovensky – rýchla inštalácia
@@ -76,6 +77,8 @@ a Python set up on each PC, so on a copied folder no place could be built and th
 4. Na inom počítači spusti `Install.cmd` zo zipu. Skopírovaný priečinok nestačí, lebo cesty k Vanguardu a hre sú
    zapísané pre prvý počítač.
 5. Pri prvej návšteve miesta treba internet: výšky, mapy OSM a satelitné snímky sa stiahnu a uložia do cache.
+6. Mod kreslí cez Vulkan (natívny renderer Vanguardu). Ak sa obraz kreslí zle alebo hra padá pri štarte, v
+   `game\userdata\Options.ini` nastav `GXRenderer = classic`.
 
 ---
 

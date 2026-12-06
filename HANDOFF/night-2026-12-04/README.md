@@ -734,3 +734,29 @@ Rieši body 1 až 3 z položky 52. Zmenil sa len `worldserver/skynuke.ini`, engi
 - **Dym za ohňom:** VelOutward 3,8 až 5,0 a tlmenie 0,98, do 4 s je asi na 1250, nad dokresľovanou zemou.
 - GEN_VERSION 61. Letiskovej session som oznámil, že ďalšie číslo je 62 alebo vyššie.
 - Skompilované, netestované.
+
+## 60. GitHub a inštalátor s vlastným Pythonom (6. 12.)
+
+- **GitHub (majiteľ zmazal staré repá a vytvoril nové):**
+  - `24freerider/ZeroHourEarth-OpenWorld`: nová história bez e-mailu majiteľa. Stará história je len lokálna vetva `old-main` a nikdy sa nepushuje.
+  - `24freerider/GeneralsVanguard`: nový fork Vanguardu 0.9.92 s vetvou `openworld-092`.
+  - Release `v2026.12.06` vytvára a nahráva GitHub CLI (`C:\Program Files\GitHub CLI\gh.exe`, prihlásené).
+- **Vlastný Python:** Majiteľ mal na druhom PC Python, no stará verzia hlásila „Python missing“.
+  - `build-installer.ps1` pribalí embeddable Python z python.org v rovnakej verzii ako vývojový venv (3.15.2, stiahnutý do `cache\python`). K nemu dá presné balíky z `pip freeze` do `python\Lib\site-packages`.
+  - Súbor `._pth` obsahuje `..\worldserver` a `..\generator`.
+  - `Install.ps1` ho skopíruje (robocopy /PURGE) a nič neinštaluje. `Play OpenWorld.cmd` ho uprednostní pred `.venv`.
+  - Zip má 43 MB.
+- **Test:** Čistá inštalácia do dočasného priečinka. Server s PATH bez Pythonu naštartoval a načítal dáta hry. Hra z tej inštalácie nebola spustená.
+- **Platformy:** Riešenie je len pre Windows x64. Na iPade nemôže bežať druhý proces vôbec, preto by mod na iPade vyžadoval prepis servera do C++.
+
+## 61. Vulkan (natívny renderer) je predvolený (6. 12., test majiteľa)
+- **Meranie na FrontLine Sliač** (`logs\perf-20261206-1342.txt` classic, `logs\perf-20261206-1359-native.txt` native):
+  - zaťaženie hlavného vlákna (busy90) kleslo z ~91 ms na ~21 ms, lebo príkazy pre GPU nahráva vlastné vlákno;
+  - sekundy pod 15 FPS klesli z 19 na 2, najhoršia sekunda z 227 ms na 71 ms;
+  - medián FPS vyšiel nižší (28 oproti 35), ale behy neboli rovnaké: v natívnom bolo viac logiky a menej letu vysoko.
+- Majiteľ: „prišlo mi to oproti classic hneď hladšie“. Natívny renderer nemal ani jednu chybu zariadenia či prezentácie obrazu.
+- **Engine:** `kGxRendererKeyDefault = GXRENDERER_NATIVE` v `GXRendererKey.h` (commit 9054c56). Linux a iOS build natívny renderer nemajú a zostanú pri classic. Zariadenie, ktoré nenaštartuje, prepne na classic samo.
+- **Inštalátor:** raz prepíše `GXRenderer` v skopírovanom Options.ini na `native` a zapíše značku `userdata\zhe-renderer-native.done`, aby neskoršia voľba hráča zostala.
+- **Návrat:** `GXRenderer = classic` v `game\userdata\Options.ini`. Je to aj v README.
+- **Majiteľov Options.ini** je prepnutý. Záloha je `Options.ini.bak-classic`.
+- **Prvé spustenie** natívneho renderera trvá asi o 25 s dlhšie, kým si pripraví shadery.

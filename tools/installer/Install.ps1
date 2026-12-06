@@ -142,6 +142,20 @@ if (-not $profileDir) { $profileDir = Join-Path $docs 'GeneralsVanguard\Generals
 foreach ($f in 'Options.ini', 'GXUserKeys.ini', 'GXHud.ini', 'SagePatch.ini') {
     if ((Test-Path "$profileDir\$f") -and -not (Test-Path "$game\userdata\$f")) { Copy-Item "$profileDir\$f" "$game\userdata" }
 }
+# The mod runs on Vanguard's native Vulkan renderer (6/12/2026: far fewer stutters, the drawing leaves the game's main thread).
+# Vanguard's own Options.ini often says GXRenderer = classic; switch it ONCE (the marker), so a player who later picks classic
+# in the options keeps it. A PC whose Vulkan cannot start falls back to classic by itself.
+$rendMark = Join-Path $game 'userdata\zhe-renderer-native.done'
+$opts = Join-Path $game 'userdata\Options.ini'
+if (-not (Test-Path $rendMark)) {
+    if (Test-Path $opts) {
+        # Latin-1 maps every byte to one char and back, so whatever else the file holds is written back unchanged
+        $latin1 = [Text.Encoding]::GetEncoding(28591)
+        $lines = @([IO.File]::ReadAllLines($opts, $latin1) | Where-Object { $_ -notmatch '^\s*(\xEF\xBB\xBF)?GXRenderer\s*=' })
+        [IO.File]::WriteAllLines($opts, [string[]]($lines + 'GXRenderer = native'), $latin1)
+    }
+    Set-Content $rendMark 'Install.ps1 set GXRenderer = native once; delete this file to have it done again.' -Encoding Ascii
+}
 
 # --- Python for the world server ------------------------------------------------------------------------------
 Say '[3/5] Python for the world server ...' Cyan
