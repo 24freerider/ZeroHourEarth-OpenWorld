@@ -111,6 +111,17 @@ Robo "$payload\game" $game                      # generalszh.exe, its dlls, Maps
 foreach ($d in 'worldserver', 'generator', 'tools') {
     if (Test-Path "$payload\$d") { Robo "$payload\$d" (Join-Path $InstallDir $d) @('/XD', '__pycache__', '.venv', 'cache') }
 }
+# THE MOUSE CURSORS (6/12/2026, the owner: "no cursor on the other PC"): Windows loads them with LoadCursorFromFile
+# from game\Data\Cursors\*.ANI, loose files only (never from the .big archives) - a Vanguard install without them
+# leaves the game with no cursor at all. Take them from the game when Vanguard has none.
+$cursors = Join-Path $game 'Data\Cursors'
+if (@(Get-ChildItem $cursors -Filter '*.ani' -ErrorAction SilentlyContinue).Count -eq 0) {
+    $src = @((Join-Path $ZHDir 'Data\Cursors'), (Join-Path (Split-Path $ZHDir -Parent) 'Command and Conquer Generals\Data\Cursors'),
+             (Join-Path (Split-Path $ZHDir -Parent) 'Command & Conquer Generals\Data\Cursors')) |
+        Where-Object { @(Get-ChildItem $_ -Filter '*.ani' -ErrorAction SilentlyContinue).Count -gt 0 } | Select-Object -First 1
+    if ($src) { Robo $src $cursors; Say "      mouse cursors from $src" DarkGray }
+    else { Say '      WARNING: no mouse cursors (Data\Cursors\*.ani) in Vanguard or the game - the cursor will be invisible' Yellow }
+}
 # the world server's own Python (6/12/2026): mirrored, so a newer package leaves no old files behind
 if (Test-Path "$payload\python") { Robo "$payload\python" (Join-Path $InstallDir 'python') @('/PURGE') }
 Copy-Item "$payload\Play OpenWorld.cmd", "$payload\README.txt", "$payload\VERSION.txt" $InstallDir -Force -ErrorAction SilentlyContinue
@@ -238,6 +249,6 @@ if (-not $NoShortcuts) {
 Say '[5/5] Check ...' Cyan
 $exe = Get-Item "$game\generalszh.exe"
 $maps = @(Get-ChildItem "$game\Maps" -Directory -Filter 'WorldExploration*' -ErrorAction SilentlyContinue).Count
-Say ("      engine {0:N0} bytes, {1} World Exploration maps" -f $exe.Length, $maps)
+Say ("      engine {0:N0} bytes, {1} World Exploration maps, {2} mouse cursors" -f $exe.Length, $maps, @(Get-ChildItem (Join-Path $game 'Data\Cursors') -Filter '*.ani' -ErrorAction SilentlyContinue).Count)
 Say "`nDone. Start 'Zero Hour Earth - Open World' (desktop), then MAIN MENU > WORLD EXPLORATION." Green
 Say "To update after a new Vanguard release: install the matching Zero Hour Earth package and run Install.cmd." DarkGray
