@@ -14,11 +14,14 @@ if not exist "%ROOT%game\generalszh.exe" (
   exit /b 1
 )
 
-rem The world server streams terrain, roads and buildings to the game over a local socket.
-if exist "%ROOT%worldserver\.venv\Scripts\python.exe" (
+rem The world server streams terrain, roads and buildings to the game over a local socket. Its Python comes with
+rem the mod (python\); an older install's worldserver\.venv is the fallback.
+if exist "%ROOT%python\python.exe" (
+  start "ZH Earth world server" /min "%ROOT%python\python.exe" "%ROOT%worldserver\server.py"
+) else if exist "%ROOT%worldserver\.venv\Scripts\python.exe" (
   start "ZH Earth world server" /min "%ROOT%worldserver\.venv\Scripts\python.exe" "%ROOT%worldserver\server.py"
 ) else (
-  echo World server not set up ^(Python missing^) - World Exploration will not work. Run Install.cmd after installing Python.
+  echo World server not set up ^(its Python is missing^) - World Exploration will not work. Run Install.cmd again.
   timeout /t 5 >nul
 )
 

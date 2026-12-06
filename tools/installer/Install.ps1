@@ -1,7 +1,8 @@
 # Zero Hour Earth - Open World: installer.
 #
 # Needs: Command & Conquer Generals Zero Hour (Steam, EA app or a CD install) and Generals Vanguard (GeneralsX)
-# installed with its own installer, and Python 3.10 or newer for the world server.
+# installed with its own installer. The world server's Python comes with the package (python\); an older package
+# without it falls back to Python 3.10+ on the PC.
 #
 # The mod is installed into a folder of its own (by default "Zero Hour Earth - Open World" on the desktop): a full
 # copy of the Vanguard install with the mod's engine, maps and world server on top. Vanguard, the game and the
@@ -110,6 +111,8 @@ Robo "$payload\game" $game                      # generalszh.exe, its dlls, Maps
 foreach ($d in 'worldserver', 'generator', 'tools') {
     if (Test-Path "$payload\$d") { Robo "$payload\$d" (Join-Path $InstallDir $d) @('/XD', '__pycache__', '.venv', 'cache') }
 }
+# the world server's own Python (6/12/2026): mirrored, so a newer package leaves no old files behind
+if (Test-Path "$payload\python") { Robo "$payload\python" (Join-Path $InstallDir 'python') @('/PURGE') }
 Copy-Item "$payload\Play OpenWorld.cmd", "$payload\README.txt", "$payload\VERSION.txt" $InstallDir -Force -ErrorAction SilentlyContinue
 Copy-Item "$PSScriptRoot\Install.ps1", "$PSScriptRoot\Uninstall.ps1" $InstallDir -Force
 
@@ -132,7 +135,19 @@ foreach ($f in 'Options.ini', 'GXUserKeys.ini', 'GXHud.ini', 'SagePatch.ini') {
 # --- Python for the world server ------------------------------------------------------------------------------
 Say '[3/5] Python for the world server ...' Cyan
 $venvPy = Join-Path $InstallDir 'worldserver\.venv\Scripts\python.exe'
+$bundledPy = Join-Path $InstallDir 'python\python.exe'
 if ($SkipPython) { Say '      skipped (-SkipPython)' DarkGray }
+elseif (Test-Path $bundledPy) {
+    # the package brings its own Python with the server's packages: nothing to install, no internet needed
+    $ErrorActionPreference = 'Continue'
+    $v = @(& $bundledPy -c 'import numpy, PIL, requests, platform; print(platform.python_version())' 2>$null)
+    $code = $LASTEXITCODE
+    $ErrorActionPreference = 'Stop'
+    if ($code -ne 0) { Fail "the bundled Python ($bundledPy) does not start - unpack the zip again and rerun Install.cmd" }
+    Say ("      bundled Python {0} (comes with the mod, nothing to install)" -f "$($v[0])".Trim()) DarkGray
+    # an older install's venv is no longer used
+    if (Test-Path (Join-Path $InstallDir 'worldserver\.venv')) { Remove-Item (Join-Path $InstallDir 'worldserver\.venv') -Recurse -Force -ErrorAction SilentlyContinue }
+}
 else {
     # Native tools write warnings to stderr; under 'Stop' Windows PowerShell 5.1 turns those into terminating
     # errors. Here success is judged by $LASTEXITCODE alone.
