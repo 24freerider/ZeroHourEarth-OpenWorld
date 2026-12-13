@@ -36,6 +36,9 @@ function Robo($from, $to, [string[]]$extra = @()) {
 
 # engine
 Copy-Item "$zh\generalszh.exe", "$zh\zlib1.dll", "$build\_deps\openal_soft-build\RelWithDebInfo\OpenAL32.dll" "$pl\game"
+# (13/12/2026) the build machine's user name out of their paths
+& (Join-Path $root 'worldserver\.venv\Scripts\python.exe') (Join-Path $PSScriptRoot 'scrub_paths.py') "$pl\game\generalszh.exe" "$pl\game\zlib1.dll" "$pl\game\OpenAL32.dll"
+if ($LASTEXITCODE -ne 0) { throw 'scrub_paths.py failed' }
 if ($WithPdb -and (Test-Path "$zh\generalszh.pdb")) { Copy-Item "$zh\generalszh.pdb" "$pl\game" }
 # our loose data: the World Exploration maps (with their map.ini) and whatever else gamedata\ overrides
 Robo (Join-Path $root 'gamedata') "$pl\game"
