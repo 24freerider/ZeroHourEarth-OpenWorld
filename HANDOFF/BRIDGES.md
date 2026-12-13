@@ -17,10 +17,10 @@ Tento dokument stačí na začatie. Ostatné dokumenty otváraj, len keď na ne 
 ### Git
 Východisko je verzia na GitHube z 13. 12. 2026. Sú to dva repozitáre:
 - mód `24freerider/ZeroHourEarth-OpenWorld`, vetva `main` (server, nástroje, dokumenty),
-- engine `24freerider/GeneralsVanguard`, vetva **`openworld-092`** (podpriečinok `engine\`, je to submodul). Vetva `main` je cudzí
+- engine `24freerider/GeneralsVanguard`, vetva **`openworld-095`** (podpriečinok `engine\`, je to submodul). Vetva `main` je cudzí
   pôvodný engine bez nášho módu, z nej nevychádzaj.
 
-Pracuj v oboch na vlastnej vetve **`bridges`**. Do `main` ani `openworld-092` nič neposielaj, pull request do pôvodného
+Pracuj v oboch na vlastnej vetve **`bridges`**. Do `main` ani `openworld-095` nič neposielaj, pull request do pôvodného
 `wh1ter0se69/GeneralsVanguard` nikdy neotváraj. V priečinku na disku môžu byť aj novšie zmeny, ktoré ešte nie sú v gite, preto tam
 nepouži `git reset`, `git checkout -- <súbor>`, `git restore`, `git stash`, `git clean` ani `git add -A`.
 

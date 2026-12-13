@@ -26,7 +26,7 @@ There is also a nuke with a real crater and a mushroom cloud.
 | | |
 |---|---|
 | **Zero Hour** | Command & Conquer Generals Zero Hour from Steam, the EA app or CD. No game files are included here: you must own the game. |
-| **Generals Vanguard 0.9.92** | Installed with [its own installer](https://github.com/wh1ter0se69/GeneralsVanguard/releases). Use the version named in `VERSION.txt` in the zip. |
+| **Generals Vanguard 0.9.95** | Installed with [its own installer](https://github.com/wh1ter0se69/GeneralsVanguard/releases). Use the version named in `VERSION.txt` in the zip. |
 | **Internet** | When you visit a new place: elevation, OpenStreetMap and satellite tiles are downloaded and cached. A place you have already visited also works offline. |
 | **Disk space** | About 2.5 GB for the mod. The cache of visited places grows over time and keeps only the current version. |
 
@@ -69,7 +69,7 @@ a Python set up on each PC, so on a copied folder no place could be built and th
 
 ### Slovensky – rýchla inštalácia
 
-1. Potrebuješ Zero Hour (Steam, EA app alebo CD) a **Generals Vanguard 0.9.92** nainštalovaný jeho inštalátorom.
+1. Potrebuješ Zero Hour (Steam, EA app alebo CD) a **Generals Vanguard 0.9.95** nainštalovaný jeho inštalátorom.
    Python netreba, mod ho má v sebe.
 2. Stiahni zip z [Releases](../../releases), rozbaľ ho a dvakrát klikni na **`Install.cmd`**.
 3. Na ploche vznikne priečinok **`Zero Hour Earth - Open World`**. Spusti v ňom **`Play OpenWorld.cmd`** a v menu
@@ -85,7 +85,7 @@ a Python set up on each PC, so on a copied folder no place could be built and th
 ## Develop
 
 The engine is a fork of Generals Vanguard, linked here as the `engine` submodule. The mod branch is
-**`openworld-092`**, built on Vanguard **v0.9.92**.
+**`openworld-095`**, built on Vanguard **v0.9.95**.
 
 ```
 git clone --recurse-submodules https://github.com/24freerider/ZeroHourEarth-OpenWorld.git

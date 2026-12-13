@@ -42,7 +42,7 @@ powershell -ExecutionPolicy Bypass -File tools\stage-game.ps1 -SkipPatch       #
 & $git -C engine add -- <files by name>
 & $git -C engine commit -q -F <message file>
 ```
-Branch: `openworld-091` (on Vanguard v0.9.91; `openworld-074` is the old base, kept). Do not use `git add -A`, and do not push unless the owner asks.
+Branch: `openworld-095` (on Vanguard v0.9.95; `openworld-074` is the old base, kept). Do not use `git add -A`, and do not push unless the owner asks.
 
 ## Package for players
 ```

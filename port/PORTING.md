@@ -2,7 +2,7 @@
 
 Generals Vanguard (formerly GeneralsX) publishes each release as a tag on `origin`
 (github.com/wh1ter0se69/GeneralsVanguard): `v0.9.72`, `v0.9.73`, `v0.9.74`, … The mod is a branch on top of one
-release: `openworld` (v0.9.72), `openworld-074` (v0.9.74), `openworld-091` (v0.9.91, 27/11/2026), `openworld-092` (v0.9.92, 05/12/2026). To move it to the next release:
+release: `openworld` (v0.9.72), `openworld-074` (v0.9.74), `openworld-091` (v0.9.91, 27/11/2026), `openworld-092` (v0.9.92, 05/12/2026), `openworld-095` (v0.9.95, 13/12/2026). To move it to the next release:
 
 ```
 powershell -ExecutionPolicy Bypass -File tools\port-to-upstream.ps1 -Tag v0.9.75           # check: lists conflicts
@@ -31,6 +31,7 @@ Then:
 | The rest (39 files) | Merged automatically. |
 | **0.9.74 → 0.9.91** (8 snapshots, 244 files) | Only 3 conflicts: `CodeGui.cpp` (Vanguard's ComboBoxLike / TextEntryLike next to the mod's ButtonLike: both), `PolygonTrigger.cpp` (trigger-grid statics and the stream water lookup: both), `GameLogic::reset` (the mod's `onGameEnded()` first, then Vanguard's three resets). Found after: a fresh install has the stock camera ceiling (310) - the world now raises it itself (`kWorldMaxCameraHeight`). Vanguard's new FPS/TPS box top left overlaps the conquest HUD. |
 | **0.9.91 → 0.9.92** (1 snapshot, 60 files) | Only 1 conflict: the includes at the top of `W3DScene.cpp` (Vanguard's `<float.h>` for its GXInfantryLight, the mod's `GXDrawCost.h`): both. The 13 other files both sides touched merged by themselves. The installed Vanguard (build 8e80bdf95) is 0.9.92. Note: `build-engine.ps1 *> file` stops on CMake's warning under Windows PowerShell 5.1; pipe it (`*>&1 | Set-Content`) instead. |
+| **0.9.92 → 0.9.95** (4 commits, 106 files) | Only `HeightMap.cpp`. Vanguard caches the extra blend tiles (`buildExtraBlendTiles`, key `BlendKey`, classic renderer only): its version taken, with `HeightSample` for the heights; `streamShiftDrawn` bumps `TheGxTerrainRenderRev`. **Anything in the mod that changes the drawn terrain past `doPartialUpdate` must bump it too.** The other 11 files merged by themselves. The installed Vanguard (build 8bbad3faa) is 0.9.95. |
 
 ## Data that may change with a release
 

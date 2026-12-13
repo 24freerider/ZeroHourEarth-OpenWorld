@@ -8,7 +8,7 @@ Rules (the owner's):
 - Never start the game or `tools\run-test.ps1` without the owner's consent: they play in another window, and
   `-ClickAt` moves the real mouse.
 - After every change to the world server's output, bump `GEN_VERSION` in `worldserver\chunkgen.py`.
-- Commit only `engine\` (branch `openworld-092`) with `git commit -q -F <file>`; add files by name, not `git add -A`.
+- Commit only `engine\` (branch `openworld-095`) with `git commit -q -F <file>`; add files by name, not `git add -A`.
 - Before writing code, analyse the relevant files and propose an exact plan.
 - **Always warn and ask about anything that limits the mod.** The owner relies on your knowledge. Generals Vanguard
   runs on Windows, Linux, macOS and iPad, so check every decision against all of them, and against frame time.

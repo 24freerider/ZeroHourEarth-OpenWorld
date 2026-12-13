@@ -430,7 +430,7 @@ by bolo uložiť diel bez ihrísk (navždy) – to je rozhodnutie pre majiteľa,
 - Units behind these houses have no coloured outline: the houses are not among the scene's occluders.
 
 ### 13/12/2026, after the release: what the owner wants next
-1. **Torn shadows on the houses: fixed in the code, not seen in the game yet.** `Drawable::draw` switched the shadow of the unseen game
+1. **Torn shadows on the houses: fixed, seen in the game on 13/12/2026 (Vanguard 0.9.95).** `Drawable::draw` switched the shadow of the unseen game
    models on again every frame (stealth look); their detailed volumes fell on the bodies. Solid houses have no shadow of the model now.
 2. **Falling through a road** and the bridges: `BRIDGES.md`, part 10.
 3. **Coasts.** Strips and squares of the sea bed show over the water, along lines and in rows (the tiles' or chunks' edges?), and the near

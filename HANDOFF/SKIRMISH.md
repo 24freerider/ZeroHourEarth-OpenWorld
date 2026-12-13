@@ -155,3 +155,25 @@ Majiteľ: v Bratislave chýbal most cez Dunaj. Hľadanie ciest má len 12 vrstie
 - V SELECT PLACE je pod nájdenými miestami zelenou. Štarty sa na nej meniť nedajú. Iná veľkosť alebo SUGGEST spraví z jej miesta novú arénu (na to server treba).
 - V obyčajnom SKIRMISH je v zozname vlastných máp. Hmla, denná doba a START AS sa vezmú z posledného nastavenia EARTH SKIRMISH.
 - Podrobnosti a formát: `HANDOFF/MULTIPLAYER.md`, krok 1.
+
+## Návrh: DESIGN MATCH zo zamknutej oblasti (13. 12., na ďalšie kolo, bez kódu)
+Majiteľ: v World Exploration si zamknem mapu, jednoducho vyberiem štarty, počkám na LOADING, kým sa pripravia cesty pre jednotky, a hrám
+skirmish. „Napr. skirmish“ znamená, že neskôr môžu pribudnúť ďalšie režimy.
+
+**Priebeh**
+1. Pri stave AREA LOCKED (`GXWorldStream::lockOffered`, `m_lockOn`) pribudne tlačidlo **DESIGN MATCH**.
+2. Klik do sveta položí štart 1, 2, 3... (najviac 8), klik na štart ho zmaže. SUGGEST STARTS ich navrhne. Zelený kruh: základňa sa tu
+   zmestí, červený: nezmestí. Kontrola a prichytenie sú hotové na serveri (`M_STARTS`).
+3. Malý panel: ktorý štart som ja, armáda, obtiažnosť AI, peniaze, START AS. Predvolené hodnoty z `EarthSkirmish.ini`, takže stačí PLAY.
+4. PLAY: LOADING a zápas sa načíta cestou EARTH SKIRMISH (`GXEarthSkirmish`, `skirmish.Match`) na tom istom mieste.
+
+**Prečo nové načítanie a nie zápas priamo v bežiacom svete:** strany, AI, jej trasy a plochy základní vznikajú pri načítaní mapy. Väčšina je
+hotová, chýba vstup zo sveta, klikanie štartov v teréne a prenos stredu a veľkosti.
+
+**Obmedzenia**
+- Zápas začne s čistým svetom: zničené domy a postavené jednotky z prieskumu sa neprenesú.
+- Aréna je štvorec s veľkosťou z ponuky EARTH SKIRMISH; použije sa najbližšia k zamknutej oblasti (hranicu ukázať pred PLAY).
+- Počet základní závisí od miesta (tabuľka vyššie). V hustom meste sa ich zmestí málo.
+- Prvá príprava miesta trvá dlhšie. Kreslenie štartov nesmie čakať na server v hlavnej slučke.
+
+**Overiť pred kódom:** rozmer zamknutej oblasti oproti ponuke veľkostí, návrat zo zápasu na to isté miesto v prieskume.
