@@ -15,6 +15,7 @@ Its HeightMapData chunk is version 5 (float samples), which only the open-world 
 The world server writes a missing size itself when the game asks for it (ensure()), into gamedata/ and game/.
 """
 import argparse
+import math
 import os
 import shutil
 import struct
@@ -26,6 +27,7 @@ sys.path.insert(0, os.path.join(HERE, '..', 'generator'))
 sys.path.insert(0, HERE)
 import mapio                                            # noqa: E402
 import chunkgen                                         # noqa: E402
+import landmarks                                        # noqa: E402
 from world import load_config                           # noqa: E402
 
 MAP_NAME = 'WorldExploration'
@@ -36,11 +38,21 @@ _lock = threading.Lock()
 
 CONQUEST_ARMIES = {'A': 'FactionAmerica', 'C': 'FactionChina', 'G': 'FactionGLA'}
 
+# (12/12/2026) A skirmish's armies past the template's own three. The game hangs Data/Scripts/SkirmishScripts.scb on the sides
+# called Skirmish<side> that the MAP holds: an AI whose army has none gets no brain and counts as a human player
+# (Player::initFromDict) - it never builds, and with a "second human" in the match the debug menu refuses the cheats.
+GENERALS = ('AmericaAirForceGeneral', 'AmericaLaserGeneral', 'AmericaSuperWeaponGeneral',
+            'ChinaTankGeneral', 'ChinaNukeGeneral', 'ChinaInfantryGeneral',
+            'GLADemolitionGeneral', 'GLAToxinGeneral', 'GLAStealthGeneral')
 
-def map_name(window, zombie=False, conquest=''):
+
+def map_name(window, zombie=False, conquest='', skirmish=False):
     """The zombie run has its own variant (<name><N>Z): the Zombies side, and a map.ini - the Humvee shop and the
     zombie types (worldserver/zombie/) - that changes nothing outside this map. The conquest mode one per army
-    (<name><N>CA / CC / CG): the player of that faction and the Enemy side."""
+    (<name><N>CA / CC / CG): the player of that faction and the Enemy side. A skirmish's (<name><N>S) is written for every
+    match (build_match)."""
+    if skirmish:
+        return f'{MAP_NAME}{window}S'
     if conquest:
         return f'{MAP_NAME}{window}C{conquest}'
     if zombie:
@@ -48,8 +60,8 @@ def map_name(window, zombie=False, conquest=''):
     return MAP_NAME if window == 7 else f'{MAP_NAME}{window}'
 
 
-def map_path(root, window, base='gamedata', zombie=False, conquest=''):
-    name = map_name(window, zombie, conquest)
+def map_path(root, window, base='gamedata', zombie=False, conquest='', skirmish=False):
+    name = map_name(window, zombie, conquest, skirmish)
     return os.path.join(root, base, 'Maps', name, name + '.map')
 
 
@@ -57,7 +69,9 @@ ZOMBIE_INI = ('humvee_shop.ini', 'zombie_tiers.ini')
 # every variant's map.ini (28/11/2026): the nuke from the sky (a superweapon of the player's)
 # (04/12/2026: and the bombers and support planes the player flies - bombers.ini)
 # (05/12/2026: and the aircraft parked on the airfields' aprons - airfield.ini, chunkgen._airfield_spots)
-COMMON_INI = ('skynuke.ini', 'bombers.ini', 'airfield.ini')
+# (11/12/2026: and the civilian buildings a dozer makes - structures.ini, GXTerrainWork's STRUCTURES row)
+# (12/12/2026: the real buildings are the place's own - put_buildings)
+COMMON_INI = ('skynuke.ini', 'bombers.ini', 'airfield.ini', 'structures.ini')
 
 
 def ini_sources(zombie=False, conquest=''):
@@ -78,18 +92,35 @@ def map_ini(zombie=False, conquest=''):
     return '\n\n'.join(parts).replace('\n', '\r\n').encode('latin1', 'replace')
 
 
+def dos(text):
+    return text.replace('\n', '\r\n').encode('latin1', 'replace')
+
+
+def _read(path):
+    try:
+        with open(path, 'rb') as f:
+            return f.read()
+    except OSError:
+        return None
+
+
 def zombie_map_ini():
     """The zombie variant's map.ini (kept for callers of the old name)."""
     return map_ini(zombie=True)
 
 
-def height_chunk_v5(w, h, border, z):
-    """HeightMapData version 5: width, height, border, boundaries, sample count, format, scale, offset, samples."""
+def height_chunk_v5(w, h, border, z, samples=None):
+    """HeightMapData version 5: width, height, border, boundaries, sample count, format, scale, offset, samples (all at
+    z, or a h x w array)."""
     n = w * h
     out = struct.pack('<III', w, h, border)
     out += struct.pack('<I', 1) + struct.pack('<II', w - 2 * border, h - 2 * border)
     out += struct.pack('<I', n)
     out += struct.pack('<Iff', HEIGHT_FORMAT_F32, 1.0, 0.0)
+    if samples is not None:
+        if samples.shape != (h, w):
+            raise ValueError(f'the heights are {samples.shape}, the map {h} x {w}')
+        return out + samples.astype('<f4').tobytes()
     out += struct.pack(f'<{n}f', *([float(z)] * n))
     return out
 
@@ -137,23 +168,96 @@ def sides_chunk(m, zombie=False, conquest=''):
     return b''.join(out)
 
 
-def build(root, window=None, chunk_cells=None, log=print, zombie=False, conquest=''):
+def add_generals(m):
+    """The sides of the nine generals added to the template's (the civilians, SkirmishAmerica / China / GLA)."""
+    mapio.write_sides(m, [dict(name='Skirmish' + g, display='Skirmish' + g, faction='Faction' + g) for g in GENERALS], {})
+
+
+def waypoint_links(points):
+    """The WaypointsList chunk of these paths: each a list of waypoint ids, linked one after the other."""
+    links = [(a, b) for ids in points for a, b in zip(ids[:-1], ids[1:])]
+    return struct.pack('<I', len(links)) + b''.join(struct.pack('<II', a, b) for a, b in links)
+
+
+def match_parts(m, proto, match):
+    """(12/12/2026) What a skirmish's map has that the others do not (skirmish.Match): -> (objects, the WaypointsList
+    chunk, the PolygonTriggers chunk). The names are the skirmish AI's own: Player_<n>_Start; the attack paths
+    Center / Flank / Backdoor<n> towards player n's base; InnerPerimeter<n> and OuterPerimeter<n> round it."""
+    ox, oy = match.corner()
+    size = match.side * match.g.n * 10.0
+    bases = match.d['bases']
+
+    def put(name, x, y, angle, uid, more=()):
+        """An object at world x, y; its z is above the ground: 0."""
+        props = [(key(m, 'uniqueID', 3), uid), (key(m, 'objectName', 3), uid), (key(m, 'objectInitialHealth', 1), 100),
+                 (key(m, 'objectEnabled', 0), 1), (key(m, 'objectIndestructible', 0), 0),
+                 (key(m, 'objectUnsellable', 0), 0), (key(m, 'objectPowered', 0), 1),
+                 (key(m, 'objectRecruitableAI', 0), 1), (key(m, 'objectTargetable', 0), 0),
+                 (key(m, 'originalOwner', 3), 'team')]
+        return mapio.MapObject(proto.ver, min(max(x - ox, 20.0), size - 20.0), min(max(y - oy, 20.0), size - 20.0), 0.0,
+                               angle % (2 * math.pi), proto.flags, name, props + list(more))
+
+    ids = []
+
+    def waypoint(name, x, y, label=None):
+        ids.append(len(ids) + 1)
+        more = [(key(m, 'waypointID', 1), ids[-1]), (key(m, 'waypointName', 3), name)]
+        if label is not None:
+            more += [(key(m, 'waypointPathLabel1', 3), label), (key(m, 'waypointPathBiDirectional', 0), 0)]
+        objects.append(put('*Waypoints/Waypoint', x, y, 0.0, name, more))
+        return ids[-1]
+
+    objects = []
+    waypoint('InitialCameraPosition', bases[0]['x'], bases[0]['y'])
+    for i, b in enumerate(bases, 1):
+        waypoint(f'Player_{i}_Start', b['x'], b['y'])
+    # a path from every other base to each: branches of one label (the AI's units join the nearest point of it), one that
+    # meets another going on along it
+    paths = []
+    for label, ways in sorted(match.d['paths'].items()):
+        branch = []
+        for w, way in enumerate(ways):
+            branch.append([waypoint(f'ZHE_{label}_{w}_{k}', x, y, label) for k, (x, y) in enumerate(way['points'])])
+            if way['join'] is not None:
+                paths.append(branch[w] + [branch[way['join'][0]][way['join'][1]]])
+            else:
+                paths.append(branch[w])
+    areas = []
+    for i, b in enumerate(bases, 1):
+        dock, pile = b['dock'], b['pile']
+        objects.append(put('SupplyDock', dock[0], dock[1], dock[2], f'ZHE_Supply_{i}'))
+        objects.append(put('SupplyPileSmall', pile[0], pile[1], dock[2], f'ZHE_SupplyPile_{i}'))
+        for name, r in ((f'InnerPerimeter{i}', 0.55), (f'OuterPerimeter{i}', 1.1)):
+            r *= 2 * b['zones'][0][2]                       # of the base's level square
+            areas.append((name, b['z'], [(b['x'] - ox + r * math.cos(k * math.pi / 8), b['y'] - oy + r * math.sin(k * math.pi / 8))
+                                         for k in range(16)]))
+    out = [struct.pack('<I', len(areas))]
+    for k, (name, z, poly) in enumerate(areas, 1):
+        out.append(mapio._wstr(name) + mapio._wstr('') + struct.pack('<IBBII', k, 0, 0, 0, len(poly)))
+        for x, y in poly:
+            out.append(struct.pack('<iii', int(min(max(x, 1), size - 1)), int(min(max(y, 1), size - 1)), int(round(z))))
+    return objects, waypoint_links(paths), b''.join(out)
+
+
+def build(root, window=None, chunk_cells=None, log=print, zombie=False, conquest='', match=None, buildings=()):
     """Write the base map of a window x window window into gamedata/ (zombie: the zombie run's variant, with its
-    map.ini); returns its path."""
+    map.ini; match: a skirmish's own, see build_match); returns its path."""
     cfg = load_config(root)
     window = int(window or cfg['window_chunks'])
     if window < 3 or window % 2 == 0:
         raise ValueError(f'the window must be odd and at least 3, not {window}')
-    size = window * int(chunk_cells or cfg['chunk_cells'])
+    size = (window if match is None else match.side) * int(chunk_cells or cfg['chunk_cells'])
     m = mapio.MapFile.read(os.path.join(HERE, '..', 'generator', 'template.map'))
     tail = mapio.BlendTail.parse(m.blend.tail, m.height.w, m.height.h)
     names = [c[4] for c in tail.classes]
     if names != chunkgen.GROUND_CLASSES[:len(names)]:
         raise SystemExit(f'template.map palette {names} does not start chunkgen.GROUND_CLASSES')
-    # the classes past the template's palette (the map generator does the same): 128 px textures, 2 x 2 tiles
+    # the classes past the template's palette (the map generator does the same): 128 px textures, 2 x 2 tiles, or
+    # as chunkgen.GROUND_CLASS_TILES says (the snow: 256 px, 4 x 4)
     for extra in chunkgen.GROUND_CLASSES[len(names):]:
         nxt = max(c[0] + c[1] for c in tail.classes)
-        tail.classes.append((nxt, 4, 2, 0, extra))
+        side = chunkgen.GROUND_CLASS_TILES.get(extra, 2)
+        tail.classes.append((nxt, side * side, side, 0, extra))
     tail.num_bitmap_tiles = max(c[0] + c[1] for c in tail.classes)
     names = [c[4] for c in tail.classes]
 
@@ -184,33 +288,52 @@ def build(root, window=None, chunk_cells=None, log=print, zombie=False, conquest
         props.append((k, v))
     m.objects = [mapio.MapObject(proto.ver, centre, centre, 0.0, 0.0, proto.flags, proto.name, props)]
 
-    sides = sides_chunk(m, zombie, conquest)
+    if match is not None:
+        # a skirmish: the template's own sides (the civilians, and SkirmishAmerica / China / GLA, which the game's skirmish
+        # scripts are hung on) and the nine generals', and the real ground - the game puts the command centres down before
+        # the chunks' is laid
+        add_generals(m)
+        m.objects, links, areas = match_parts(m, proto, match)
+        heights = height_chunk_v5(size, size, 0, 0.0, match.heights())
+        chunks = {'HeightMapData': heights, 'WaypointsList': links, 'PolygonTriggers': areas}
+    else:
+        chunks = {'HeightMapData': height_chunk_v5(size, size, 0, chunkgen.ZBASE), 'SidesList': sides_chunk(m, zombie, conquest)}
     for c in m.chunks:
+        if c[0] in chunks:
+            c[2] = chunks[c[0]]
         if c[0] == 'HeightMapData':
             c[1] = 5
-            c[2] = height_chunk_v5(size, size, 0, chunkgen.ZBASE)
-        elif c[0] == 'SidesList':
-            c[2] = sides
-    path = map_path(root, window, zombie=zombie, conquest=conquest)
+    path = map_path(root, window, zombie=zombie, conquest=conquest, skirmish=match is not None)
     os.makedirs(os.path.dirname(path), exist_ok=True)
     m.write(path)
     with open(os.path.join(os.path.dirname(path), 'map.ini'), 'wb') as f:
-        f.write(map_ini(zombie, conquest))
-    log(f'{path}: {window} x {window} chunks, {size} x {size} vertices, ground z {chunkgen.ZBASE:.0f}, '
+        f.write(map_ini(zombie, conquest) + dos(landmarks.objects_ini(buildings)))
+    log(f'{path}: {window} x {window} chunks' + ('' if match is None else f' in {match.side} x {match.side}') + f', {size} x {size} vertices, '
+        + (f'ground z {chunkgen.ZBASE:.0f}, ' if match is None else f'{len(m.objects)} waypoints and supplies, ') +
         f'{len(names)} ground textures, {os.path.getsize(path) / 1024:.0f} KB')
     return path
 
 
+def palette_current(path):
+    """(11/12/2026) Does the base map hold every ground texture of chunkgen.GROUND_CLASSES, in order? A map made
+    before a texture was added (the snow) is made again: a chunk's ground past its palette would not draw."""
+    try:
+        m = mapio.MapFile.read(path)
+        tail = mapio.BlendTail.parse(m.blend.tail, m.height.w, m.height.h)
+        return [c[4] for c in tail.classes] == chunkgen.GROUND_CLASSES
+    except Exception:
+        return False
+
+
 def ensure(root, window, chunk_cells=None, log=print, zombie=False, conquest=''):
     """The base map of this window exists in gamedata/ and in the staged game/ folder: write / copy what is missing.
-    A variant's map.ini is written again whenever one of its sources (ini_sources) is newer. Returns a description of
+    A variant's map.ini is written again whenever it is not what its sources (ini_sources) make. Returns a description of
     what was done, '' when both were there."""
     with _lock:
         done = []
         src = map_path(root, window, zombie=zombie, conquest=conquest)
         ini = os.path.join(os.path.dirname(src), 'map.ini')
-        stale = os.path.isfile(src) and (not os.path.isfile(ini) or os.path.getmtime(ini) < max(
-            os.path.getmtime(p) for p in ini_sources(zombie, conquest)))
+        stale = os.path.isfile(src) and (not os.path.isfile(ini) or _read(ini) != map_ini(zombie, conquest) or not palette_current(src))
         if not os.path.isfile(src) or stale:
             build(root, window, chunk_cells, log, zombie, conquest)
             done.append('generated')
@@ -223,6 +346,38 @@ def ensure(root, window, chunk_cells=None, log=print, zombie=False, conquest='')
             shutil.copyfile(ini, dst_ini)
             done.append(f'copied to {dst}')
         return ', '.join(done)
+
+
+def put_buildings(root, window, buildings, zombie=False, conquest=''):
+    """(12/12/2026) The real buildings of the place that is being opened (landmarks.objects_ini) into the map.ini beside the staged
+    map of this window, and their names into its map.str: the map itself is every place's, these two are the place's."""
+    with _lock:
+        folder = os.path.dirname(map_path(root, window, 'game', zombie, conquest))
+        if os.path.isdir(folder):
+            for name, data in (('map.ini', map_ini(zombie, conquest) + dos(landmarks.objects_ini(buildings))),
+                               ('map.str', dos(landmarks.strings(buildings)))):
+                path = os.path.join(folder, name)
+                if _read(path) != data:
+                    with open(path, 'wb') as f:
+                        f.write(data)
+
+
+def build_match(root, match, log=print, buildings=()):
+    """(12/12/2026) The base map of one skirmish (skirmish.Match), written for it into gamedata/ and the staged game/:
+    the real ground with the two sites level, the starts, the supplies, the attack paths and the areas of the AI's scripts.
+    Named by the arena's size; the map itself is as much bigger as the land round it (skirmish.MARGIN)."""
+    with _lock:
+        src = build(root, match.window, match.g.n, log, match=match, buildings=buildings)
+        with open(os.path.join(os.path.dirname(src), 'map.str'), 'wb') as f:
+            f.write(dos(landmarks.strings(buildings)))
+        if os.path.isdir(os.path.join(root, 'game')):
+            dst = map_path(root, match.window, 'game', skirmish=True)
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            shutil.copyfile(src, dst)
+            for name in ('map.ini', 'map.str'):
+                shutil.copyfile(os.path.join(os.path.dirname(src), name), os.path.join(os.path.dirname(dst), name))
+            return dst
+        return src
 
 
 if __name__ == '__main__':

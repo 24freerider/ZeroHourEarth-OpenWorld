@@ -131,7 +131,8 @@ def _geometry(gtype, cmds):
     return polys
 
 
-def decode(data, layers=None):
+def decode(data, layers=None, want=None):
+    """want(layer, props) -> False: the feature is left out before its geometry is unpacked (12/12/2026, realbuildings.py)."""
     out = {}
     for field, layer in _fields(data):
         if field != 3:
@@ -167,6 +168,8 @@ def decode(data, layers=None):
                 if decoded[vi] is None:
                     decoded[vi] = (_value(values[vi]),)
                 props[keys[t[k]]] = decoded[vi][0]
+            if want is not None and not want(name, props):
+                continue
             parts = _geometry(gtype, _packed(geom))
             if parts:
                 features.append((gtype, parts, props))

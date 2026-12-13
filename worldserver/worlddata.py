@@ -248,6 +248,7 @@ class WorldData:
         self.grid, self.vt, self.pool, self.log = grid, vector_tiles, pool, log
         self.extras = extras
         self.landcover = None                           # sources.WorldCover (set by the session)
+        self.snowtiles = None                           # satellite.SnowTiles (set by the session)
         self.z = vector_tiles.z
         self.tiles = LRU(40)
 

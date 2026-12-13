@@ -21,3 +21,6 @@ crater
 crater-*.png
 fresh2
 Play OpenWorld - test*.cmd
+
+# 3D models of cities got with a consent, and the consents themselves: never in the repository
+city-models/

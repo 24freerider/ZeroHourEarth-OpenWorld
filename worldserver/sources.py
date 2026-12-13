@@ -126,13 +126,13 @@ class Net:
             self._local.s = s
         return s
 
-    def get(self, url, timeout=20, params=None):
+    def get(self, url, timeout=20, params=None, headers=None):
         """-> (status, bytes). status 0 = no answer at all."""
         if self.offline:
             return 0, b''
         t = time.perf_counter()
         try:
-            r = self._session().get(url, timeout=timeout, params=params)
+            r = self._session().get(url, timeout=timeout, params=params, headers=headers)
             data = r.content
             with self.lock:
                 self.requests += 1

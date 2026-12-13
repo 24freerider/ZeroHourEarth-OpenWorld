@@ -17,12 +17,14 @@ Chunk payload (little endian), all x / y relative to the chunk's south-west corn
     u32 count, roads:   u16 type u8 rank u8 flags f32 width u32 points, points * (f32 lx ly lz rx ry rz s)
     u32 count, objects: u16 template u8 kind u8 flags f32 x y z angle scale u64 id
     u32 count, water:   f32 z u8 flags u8[3] u32 points, points * (f32 x y)
+    the houses' simple bodies, for afar:                        houses.py
 """
 import math
 import os
 import re
 import struct
 import sys
+import zlib
 
 import numpy as np
 from PIL import Image, ImageDraw
@@ -30,6 +32,8 @@ from PIL import Image, ImageDraw
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'generator'))
 import geo                                              # noqa: E402
 import gconst                                           # noqa: E402
+import houses                                           # noqa: E402
+import landmarks                                        # noqa: E402
 import worlddata                                        # noqa: E402
 
 from worldgrid import CELL_UNITS
@@ -47,7 +51,7 @@ ROAD_STEP = 2.0
 SHOULDER_GRADE = 0.5        # a road's shoulder widens until it climbs at most this (a bed across a steep hillside)
 SHOULDER_MORE = 6.0         # ... by at most this many cells
 ZBASE = 4000.0              # world z of the session's reference elevation: room below for valleys and seas
-GEN_VERSION = 61  # bump when the output for the same input changes (invalidates cached chunks)
+GEN_VERSION = 69  # bump when the output for the same input changes (invalidates cached chunks)
 
 # ground classes, in the order of the texture palette of the base map (worldmap.py writes the same list)
 GROUND_CLASSES = ['GrassMediumType1', 'GrassMediumType11', 'DirtMediumType1', 'SandMediumType1', 'RocksMediumType1',
@@ -55,9 +59,45 @@ GROUND_CLASSES = ['GrassMediumType1', 'GrassMediumType11', 'DirtMediumType1', 'S
                   'GrassMediumType38a', 'Cobble01',
                   'SandType1',             # past the template's palette: worldmap.py adds it (fields: light brown soil)
                   'DirtMediumType2',       # likewise: never in a chunk - the client's nuke crater (ash, the middle)
-                  'GrassMediumType23brown']  # likewise: the crater's outer zone (scorched grass)
+                  'GrassMediumType23brown',  # likewise: the crater's outer zone (scorched grass)
+                  # (11/12/2026, the owner: "the Alps and Everest - snow and rock, as the satellite sees them"): the
+                  # game's own snow (Terrain.big, 256 px); worldmap.py adds them like the three above
+                  'SnowType5',             # ESA WorldCover "snow and ice" (70): permanent snow, glaciers
+                  'RocksMediumType1Snow',  # the same on a steep slope: snowy rock
+                  'CliffMediumType15snow',  # and on a cliff
+                  # (11/12/2026, the owner: the Tatras' rock is grey-white from above, ours was the tan desert gravel):
+                  # high mountains' own grey - scree on bare ground, a grey wall where it is steep
+                  'RocksType2',            # grey scree (128 px)
+                  'CliffMediumType9']      # grey rock wall
 G_GRASS, G_FOREST, G_DIRT, G_SAND, G_ROCK, G_CLIFF, G_ASPHALT, G_CONCRETE, G_COBBLE, G_WOOD, G_FIELD, G_COBBLE2, \
-    G_FARM, G_BURNT, G_SCORCHED = range(15)
+    G_FARM, G_BURNT, G_SCORCHED, G_SNOW, G_SNOWROCK, G_SNOWCLIFF, G_MROCK, G_MCLIFF = range(20)
+# the side of a class's texture in tiles (64 px each) where it is not 2 (128 px): the classes past the template's palette
+GROUND_CLASS_TILES = {'SnowType5': 4, 'RocksMediumType1Snow': 4, 'CliffMediumType15snow': 4, 'CliffMediumType9': 4}
+# the ground the satellites' snow and bare rock may cover: open land, never paving, a pitch or an airfield
+NATURAL_GROUND = (G_GRASS, G_FOREST, G_DIRT, G_SAND, G_ROCK, G_CLIFF, G_FARM, G_MROCK, G_MCLIFF)
+BARE_ROCK_ABOVE_M = 1200.0      # WorldCover "bare / sparse vegetation" (60) above this (metres above sea): rock and scree;
+                                # rock and cliffs from the slope turn the mountains' grey there too
+SAT_SNOW_ABOVE_M = 1400.0       # the satellite picture's own snow patches (satellite.SnowTiles) only above this
+SAT_SNOW_COVER = (0, 20, 30, 60, 70, 100)   # ... and only where WorldCover says no data, shrubs, grass, bare, snow or moss
+# (12/12/2026, the owner: "the high hills are too rocky, soil and greenery should be there too") how much of a hillside is
+# green by what WorldCover sees on it, where the satellite picture is not asked (_hillside); the rest of it soil and rock
+HILL_GREEN = {0: 0.7, 10: 0.95, 20: 0.9, 30: 0.85, 40: 0.85, 50: 0.7, 60: 0.15, 90: 0.8, 95: 0.9, 100: 0.6}
+HILL_STEEP = 0.55               # a slope (metres per metre) from which rock and soil may show through (29 degrees)
+
+# (12/12/2026, the owner: "in the Arab countries and the sandy ones there will be sand, yes?") DESERTS. The ground was grass
+# wherever the map draws no sand or dune - a green Sahara. Now what WorldCover sees as bare, or built up, is sand where the
+# land for kilometres round is bare too (_desert). Only in a warm place: the mean of a year by latitude and height, roughly.
+DESERT_WARM_C = 5.0
+DESERT_LAT = 36.0               # ... and this near the equator (Arabia, the Sahara, Iran, the Mojave), or in one of these: south,
+DESERT_BOXES = ((36.0, 44.0, 47.0, 112.0), (36.0, -121.0, 42.0, -103.0), (-50.0, -74.0, -36.0, -65.0))   # west, north, east:
+                                # Central Asia and the Gobi, the Great Basin, Patagonia. (Not the bare karst of the Adriatic's
+                                # islands or the mountains' tops: rock, not sand)
+DESERT_STEP = 64                # a lattice of the world's cells: the share of bare land round each point of it,
+DESERT_NEAR_M = 500.0           # 13 x 13 looks this far apart (6 km across) - or, where those see little but houses or sea,
+DESERT_WIDE_M = 2000.0          # this far (24 km)
+DESERT_SHARE = 0.45             # sand from this share of bare land on (its edge wanders)
+DESERT_GREEN = ('park', 'garden', 'grass', 'village_green', 'recreation_ground', 'golf_course', 'playground',
+                'allotments', 'orchard', 'vineyard', 'plant_nursery', 'forest', 'wood')     # what people water stays green
 
 LAND_GROUND = {
     'forest': G_FOREST, 'wood': G_FOREST,
@@ -196,8 +236,8 @@ AERO_LEVEL_M = 40.0             # a runway, a taxiway, an apron: the ground aver
 TAXI_WIDTH_M = 18.0
 AERO_SALT = 5                   # the parked aircraft's prop salt (object ids)
 # slot (along the row, across it) in m, chance a slot is taken, at most this many on one apron
-PARK_SLOTS = {'EARTH_ParkedAirliner': (34.0, 34.0, 0.6, 3), 'EARTH_ParkedTurboprop': (21.0, 21.0, 0.5, 2),
-              'EARTH_ParkedCessna': (10.0, 11.0, 0.5, 4), 'fighter': (15.0, 17.0, 0.4, 4),
+PARK_SLOTS = {'EARTH_ParkedAirliner': (60.0, 52.0, 0.6, 3), 'EARTH_ParkedTurboprop': (31.0, 31.0, 0.5, 2),
+              'EARTH_ParkedCessna': (14.0, 15.0, 0.5, 4),'fighter': (15.0, 17.0, 0.4, 4),
               'EARTH_ParkedTransport': (23.0, 24.0, 0.7, 2)}
 
 
@@ -494,6 +534,10 @@ def _ring_gap(a, b):
     return min(one(a, b), one(b, a))
 
 
+LANDMARK_REACH_M = 60000.0      # landmarks past this from the grid's anchor are another place's
+LANDMARK_EDGE = 8.0             # cells over which the ground round a hand-made landmark comes back to its own height
+
+
 class _Block:
     """Sections of a block of flats mapped one by one, joined (see _Region._merge_sections): it stands in for a
     worlddata.Building."""
@@ -539,7 +583,7 @@ class Models:
 
 # ------------------------------------------------------------------------------------------------- generator
 class ChunkGenerator:
-    def __init__(self, grid, dem, data, models, elev0_m, options=None, log=print):
+    def __init__(self, grid, dem, data, models, elev0_m, options=None, log=print, real=()):
         self.grid, self.dem, self.data, self.models, self.log = grid, dem, data, models, log
         self.elev0 = float(elev0_m)
         self.opt = dict(tree_spacing=34.0, trees=True, buildings=True, smooth=1)
@@ -584,10 +628,50 @@ class ChunkGenerator:
                            ('air_civil', AIR_CIVIL_MODELS)):
             self.style_models[cls] = [m for m in names if models.has(m)]
             self.dense_models[cls] = list(self.style_models[cls])
+        # (12/12/2026) LANDMARKS: real buildings with models of their own (landmarks.py), where they really stand; `real`: the
+        # place's list (realbuildings.around)
+        self.landmarks = []
+        self.solid = bool(self.opt.get('solid'))     # (13/12/2026: houses.py)
+        for lm in real:
+            x, y = (float(v) for v in grid.to_units(lm['lat'], lm['lon']))
+            if max(abs(x), abs(y)) > LANDMARK_REACH_M * grid.upm:
+                continue
+            L, W = lm['box'][0] * grid.upm, lm['box'][1] * grid.upm
+            c, s = math.cos(lm['angle']), math.sin(lm['angle'])
+            rings = [[(x + (u * c - v * s) * grid.upm, y + (u * s + v * c) * grid.upm) for u, v in ring]
+                     for ring in [p['ring'] for p in lm.get('parts', ())] + lm['outline']]
+            pts = [q for ring in rings for q in ring] + [(x, y)]
+            name = landmarks.template(lm)
+            models.sizes[name] = (L, W)
+            if models.objects is not None:
+                models.objects.add(name)
+            self.landmarks.append(dict(name=name, x=x, y=y, L=L, W=W, angle=lm['angle'], rings=rings, pad=lm.get('pad', lm['key'] != 'UFO'), ground=None,
+                                       H=lm['box'][2], found='solid' in lm, edge=LANDMARK_EDGE if 'solid' not in lm else 5.0 if max(L, W) > 800 else 3.0,
+                                       middles=[(*landmarks.middle(ring), abs(landmarks.area2(ring)) / 2) for ring in rings] if 'solid' in lm else (),
+                                       bbox=(min(p[0] for p in pts), min(p[1] for p in pts), max(p[0] for p in pts), max(p[1] for p in pts))))
         self.props = {k: [m for m in names if models.has_object(m)] for k, names in PROP_SETS.items()}
         self.trees_broad = [t for t in gconst.BROADLEAF if models.has_object(t)] or ['TreeOak01']
         self.trees_conifer = [t for t in gconst.CONIFER if models.has_object(t)] or self.trees_broad
         self.bushes = [t for t in gconst.BUSHES if models.has_object(t)] or self.trees_broad
+        # (12/12/2026) deserts: the game's palms there, and whether there may be one here at all (_Region._desert)
+        self.trees_palm = [t for t in ('TreePalm1', 'TreePalm2', 'TreePalm03', 'TreePalm04', 'TreePalm1short', 'TreePalm2short')
+                           if models.has_object(t)] or self.trees_broad
+        warm = 28.0 - 0.4 * max(0.0, abs(grid.lat0) - 15.0) - 6.5 * max(0.0, self.elev0) / 1000.0
+        self.desert = warm > DESERT_WARM_C and (abs(grid.lat0) < DESERT_LAT or any(
+            a <= grid.lat0 <= c and b <= grid.lon0 <= d for a, b, c, d in DESERT_BOXES))
+        self.desert_lattice = {}                    # (i, j) of the lattice -> the share of bare land round it
+
+    def landmark_ground(self, lm):
+        """The level a landmark stands on, in metres: the same for every chunk its ground reaches into (from the elevation
+        model itself, not from the region being made). The lower middle of what lies under it - the model may hold the
+        building itself, as a bump."""
+        if lm['ground'] is None:
+            c, s = math.cos(lm['angle']), math.sin(lm['angle'])
+            u, v = np.meshgrid(np.linspace(-lm['L'] / 2, lm['L'] / 2, 13), np.linspace(-lm['W'] / 2, lm['W'] / 2, 13))
+            lat, lon = self.grid.from_units(lm['x'] + u * c - v * s, lm['y'] + u * s + v * c)
+            under = self.dem.sample(lat, lon, self.demz)
+            lm['ground'] = float(np.percentile(under, 40))
+        return lm['ground']
 
     # ---- world z of an elevation in metres
     def z_of(self, metres):
@@ -614,6 +698,9 @@ class _Region:
         self.gi0, self.gj0, self.rw, self.rh = gi0, gj0, rw, rh
         self.x0, self.y0 = gi0 * CELL_UNITS, gj0 * CELL_UNITS
         self.x1, self.y1 = (gi0 + rw - 1) * CELL_UNITS, (gj0 + rh - 1) * CELL_UNITS
+        by = 400.0                                          # the landmarks in reach of this region
+        self.landmarks = [lm for lm in gen.landmarks if lm['bbox'][0] < self.x1 + by and lm['bbox'][2] > self.x0 - by and
+                          lm['bbox'][1] < self.y1 + by and lm['bbox'][3] > self.y0 - by]
 
     # world units -> fractional vertex index of the region
     def fx(self, x): return np.asarray(x, float) / CELL_UNITS - self.gi0
@@ -653,6 +740,20 @@ class _Region:
             self.wc = lc.sample(lat, lon)
             if self.wc is None:
                 self.complete = False
+        # (11/12/2026) the satellite picture's snow patches, asked for only where they may be: high, open ground
+        self.sat_snow = self.sat_green = None            # (12/12/2026: and how green the picture is there; -1 not asked)
+        st = getattr(gen.data, 'snowtiles', None)
+        if st is not None and self.wc is not None:
+            cand = (self.E0 > SAT_SNOW_ABOVE_M) & np.isin(self.wc, SAT_SNOW_COVER)
+            if cand.any():
+                s = st.sample(lat[cand], lon[cand])
+                if s is None:
+                    self.complete = False                # its tiles are on their way: the chunk is made again
+                else:
+                    self.sat_snow = np.zeros(cand.shape, bool)
+                    self.sat_snow[cand] = s[0]
+                    self.sat_green = np.full(cand.shape, -1.0, np.float32)
+                    self.sat_green[cand] = s[1]
 
         self._airfield()                                 # (05/12/2026) levels the paved ground first: pads, roads follow
         self._buildings_prepare()
@@ -671,6 +772,7 @@ class _Region:
         self._dry_roads()
         self._sidewalks()
         self._roads()
+        self._landmark_pads()                            # (a path through a castle's yard does not bend its floor)
         self._water()
         self._bridges()
         self._ground()
@@ -1391,11 +1493,67 @@ class _Region:
         return False
 
     # ---- buildings: footprint rectangles and the level pads under them
+    def _in_landmark(self, b):
+        """Is this house of the map a landmark, or a piece of one? (its own model stands there)"""
+        for lm in self.landmarks:
+            x0, y0, x1, y1 = lm['bbox']
+            if not (x0 <= b.cx <= x1 and y0 <= b.cy <= y1):
+                continue
+            if lm['found']:                                 # (its neighbours stand wall to wall with it: only what is it)
+                if any(geo.point_in_poly(b.cx, b.cy, r) for r in lm['rings']) or \
+                        any(math.hypot(b.cx - x, b.cy - y) < 24.0 and .6 < b.area / max(a, 1.0) < 1.7 for x, y, a in lm['middles']) or \
+                        any(sum(geo.point_in_poly(float(x), float(y), r) for x, y in b.ring) > .45 * len(b.ring) for r in lm['rings']):
+                    return True
+                continue
+            c, s = math.cos(lm['angle']), math.sin(lm['angle'])
+            u, v = (b.cx - lm['x']) * c + (b.cy - lm['y']) * s, -(b.cx - lm['x']) * s + (b.cy - lm['y']) * c
+            if (abs(u) < lm['L'] / 2 and abs(v) < lm['W'] / 2) or any(geo.point_in_poly(b.cx, b.cy, r) for r in lm['rings']):
+                return True
+        return False
+
+    def _near_landmark(self, x, y, by=100.0):
+        """Within so many units of a landmark's box?"""
+        for lm in self.landmarks:
+            c, s = math.cos(lm['angle']), math.sin(lm['angle'])
+            if abs((x - lm['x']) * c + (y - lm['y']) * s) < lm['L'] / 2 + by and abs(-(x - lm['x']) * s + (y - lm['y']) * c) < lm['W'] / 2 + by:
+                return True
+        return False
+
+    def _landmark_pads(self):
+        """The ground under a landmark level to its foot, with a soft edge (20 m; a found one's 8 - 12)."""
+        for lm in self.landmarks:
+            r = math.hypot(lm['L'], lm['W']) / 2 + lm['edge'] * CELL_UNITS
+            fcx, fcy = float(self.fx(lm['x'])), float(self.fy(lm['y']))
+            k = r / CELL_UNITS
+            if not lm['pad'] or fcx + k < 0 or fcy + k < 0 or fcx - k > self.rw or fcy - k > self.rh:
+                continue
+            target = self.gen.landmark_ground(lm)
+            i0, i1 = max(0, int(fcx - k)), min(self.rw, int(fcx + k) + 2)         # (only where it reaches)
+            j0, j1 = max(0, int(fcy - k)), min(self.rh, int(fcy + k) + 2)
+            H, pad_w = self.H[j0:j1, i0:i1], self.pad_w[j0:j1, i0:i1]
+            ii, jj = np.meshgrid(np.arange(i0, i1) - fcx, np.arange(j0, j1) - fcy)
+            c, s = math.cos(lm['angle']), math.sin(lm['angle'])
+            u, v = ii * c + jj * s, -ii * s + jj * c
+            d = np.maximum(np.maximum(np.abs(u) - lm['L'] / 2 / CELL_UNITS - 0.8, np.abs(v) - lm['W'] / 2 / CELL_UNITS - 0.8), 0.0)
+            w = smoothstep(1.0 - d / lm['edge']).astype(np.float32)
+            if lm['found']:
+                # (a found one stands on its slope: the hill stays but for what would bury it or leave it in the air - its walls
+                # reach landmarks.DEEP down; the game puts it on the ground of its middle, so that is its foot)
+                deep, high = landmarks.DEEP - 1.0, min(5.0, .28 * lm['H'])
+                H += (np.clip(H, target - deep, target + high) - H) * w
+                near = smoothstep(1.0 - np.hypot(ii, jj) / 3.5).astype(np.float32)
+                H += (target - H) * np.minimum(near * 1.6, 1.0)
+            else:
+                H += (target - H) * w
+            np.maximum(pad_w, smoothstep(1.0 - d / 2.5).astype(np.float32), out=pad_w)
+
     def _buildings_prepare(self):
         self.brects = []
         seen = {}
         for b in sorted(self.data.buildings, key=lambda b: (round(b.cx, 2), round(b.cy, 2))):
             if b.area < 6 * self.grid.upm ** 2:                      # under 6 m2: a kiosk, a shrine, noise
+                continue
+            if self.landmarks and self._in_landmark(b):
                 continue
             key = (int(b.cx // 16), int(b.cy // 16))
             dup = False
@@ -1587,6 +1745,7 @@ class _Region:
             sub += np.clip((target - sub) * w, -PAD_STEP, PAD_STEP)
             pw = self.pad_w[j0:j1, i0:i1]
             np.maximum(pw, w, out=pw)
+        self._landmark_pads()
 
     # ---- pavements the map gives only as a tag of the street (sidewalk=both): drawn along town streets
     def _sidewalks(self):
@@ -2288,6 +2447,7 @@ class _Region:
             near = geo.box_mean((self.pad_w > 0.5).astype(np.float32), r_cells) > 1e-4
             near = near[sj, si]
             cls[(cls == G_FARM) & near] = G_GRASS
+        self._desert(cls, by_kind, sj, si, GI, GJ)
         # props: the areas that get them, and their cells (no tree on a car park)
         self.prop_areas = {k: [a for a in self.data.land if a.kind == k] for k in PROP_LAND if k in by_kind}
         self.prop_masks = {k: self.raster(by_kind[k], vertices=False) for k in self.prop_areas}
@@ -2316,10 +2476,10 @@ class _Region:
         # slopes: rock where it is steep (from the final heights, in metres per metre)
         gy, gx = np.gradient(self.H, self.grid.mpc)
         slope = np.hypot(gx, gy)
-        cls[(slope > 0.75) & ~self.embank] = G_ROCK
-        cls[(slope > 1.1) & ~self.embank] = G_CLIFF
+        self._hillside(cls, slope, sj, si, GI, GJ)
+        self._snow_and_rock(cls, slope, sj, si)
         # beds of lakes and streams; under every road its own surface (asphalt, concrete, cobbles or dirt)
-        cls[self.wet & (cls != G_CLIFF)] = G_SAND
+        cls[self.wet & ~np.isin(cls, (G_CLIFF, G_MCLIFF, G_SNOWCLIFF))] = G_SAND
         road = (self.road_surface != 255) & ~self.wet
         cls[road] = self.road_surface[road]
         self.cls = cls
@@ -2603,7 +2763,7 @@ class _Region:
                     continue
                 placed.append((float(e[0]), float(e[1])))
                 # the model's mouth faces +x, its rock lies along -x: -x into the tunnel
-                self.spots.append(('TrainTunnel', float(e[0]), float(e[1]), math.atan2(-dy, -dx), 9, 30.0, True))
+                self._near_landmark(float(e[0]), float(e[1])) or self.spots.append(('TrainTunnel', float(e[0]), float(e[1]), math.atan2(-dy, -dx), 9, 30.0, True))
 
     def _rail_props(self):
         """Level crossings (a gate on the right of each approach of a paved road, a crossbuck beside it; a track gets
@@ -2672,6 +2832,153 @@ class _Region:
                 (x, y), d = _at(p, s_cum, t0 + (i + 0.5) * WAGON_PITCH)
                 name = 'TrainCoalOrnament' if kind == 0 or (kind == 2 and (h >> (3 + i)) & 1) else 'TrainTankOrnament'
                 self.spots.append((name, float(x), float(y), math.atan2(d[1], d[0]), 15, 20.0, True))
+
+    def _bare_share(self):
+        """The share of bare land (WorldCover 60) among the open land round every cell, 0..1: from a lattice of the world's
+        own points, so it is the same in every block. False: a piece of the map is still on its way."""
+        gen, g, lc = self.gen, self.grid, getattr(self.gen.data, 'landcover', None)
+        st = DESERT_STEP
+        i0, j0 = self.gi0 // st, self.gj0 // st
+        i1, j1 = (self.gi0 + self.rw) // st + 1, (self.gj0 + self.rh) // st + 1
+        want = [(i, j) for j in range(j0, j1 + 1) for i in range(i0, i1 + 1) if (i, j) not in gen.desert_lattice]
+        whole = True
+        for apart in (DESERT_NEAR_M, DESERT_WIDE_M):
+            if not want:
+                break
+            k = np.arange(-6, 7) * apart * g.upm
+            P = np.array(want, float) * st * CELL_UNITS
+            X = P[:, 0, None, None] + k[None, None, :]
+            Y = P[:, 1, None, None] + k[None, :, None]
+            X, Y = np.broadcast_arrays(X, Y)
+            wc, missing = lc.sample(*g.from_units(X, Y), unknown=255)
+            if missing:
+                whole = False
+            bare = (wc == 60).sum((1, 2))
+            live = np.isin(wc, (10, 20, 30, 40, 90, 95, 100)).sum((1, 2))
+            seen = (wc != 255).all((1, 2))
+            rest = []
+            for n, key in enumerate(want):
+                if not seen[n]:
+                    continue
+                if apart == DESERT_NEAR_M and bare[n] + live[n] < 42:      # (a city's middle, a coast: looked at wider)
+                    rest.append(key)
+                else:
+                    gen.desert_lattice[key] = float(bare[n]) / max(1.0, float(bare[n] + live[n]))
+            want = rest
+        if not whole:
+            return None
+        L = np.array([[gen.desert_lattice[(i, j)] for i in range(i0, i1 + 1)] for j in range(j0, j1 + 1)])
+        fx, fy = (self.gi0 + np.arange(self.rw)) / st - i0, (self.gj0 + np.arange(self.rh)) / st - j0
+        ix, iy = np.floor(fx).astype(int), np.floor(fy).astype(int)
+        wx, wy = (fx - ix)[None, :], (fy - iy)[:, None]
+        return ((L[np.ix_(iy, ix)] * (1 - wx) + L[np.ix_(iy, ix + 1)] * wx) * (1 - wy) +
+                (L[np.ix_(iy + 1, ix)] * (1 - wx) + L[np.ix_(iy + 1, ix + 1)] * wx) * wy)
+
+    def _desert(self, cls, by_kind, sj, si, GI, GJ):
+        """(12/12/2026) Sand for the plain grass of a desert, in its towns too (DESERT_SHARE); the fields, the parks and
+        the woods the map or the satellites know stay green, dry grass is earth with tufts of it, and few trees stand on
+        sand - palms (_chunk_trees)."""
+        self.arid = np.zeros(cls.shape, bool)
+        if not self.gen.desert or self.wc is None:
+            return
+        share = self._bare_share()
+        if share is None:
+            self.complete = False                               # (made again once the map round it is in)
+            return
+        self.arid = share + 0.3 * value_noise(GI, GJ, 40.0, 75) + 0.12 * value_noise(GI, GJ, 9.0, 76) > DESERT_SHARE
+        if not self.arid.any():
+            return
+        wc = self.wc[sj, si]
+        keep = np.zeros(cls.shape, bool)
+        for kind in DESERT_GREEN:
+            if kind in by_kind:
+                keep |= self.raster(by_kind[kind], vertices=False)
+        keep = keep[sj, si]
+        plain = self.arid & (cls == G_GRASS) & ~keep
+        patch = value_noise(GI, GJ, 30.0, 77) + 0.4 * value_noise(GI, GJ, 7.0, 78)
+        dry = plain & (wc == 30)
+        sand = plain & np.isin(wc, (0, 20, 50, 60, 70, 90, 100))
+        cls[sand] = G_SAND
+        cls[sand & (patch > 0.24)] = G_DIRT                     # (gravel and earth here and there, about a tenth)
+        cls[dry & (patch > -0.12)] = G_DIRT
+        self.tree_density[sand] *= 0.35
+
+    def _hillside(self, cls, slope, sj, si, GI, GJ):
+        """(12/12/2026, the owner: "the high hills are too rocky, soil and greenery should be there too") The steep ground,
+        and the bare ground high up. It was all rock past 37 degrees, all cliff past 48, and all scree where WorldCover
+        says bare - a wooded or grassy mountainside grey from top to bottom. Now how green it is comes from the satellite
+        picture (satellite.SnowTiles, over SAT_SNOW_ABOVE_M) or WorldCover; the steeper, the more rock shows through (past
+        62 degrees nothing else); ridges and ribs are rock before gullies and hollows are; and between the rock and the
+        green lies soil, so the three run into one another in patches 15-40 m wide. World-hashed, the same in every block."""
+        wc = self.wc[sj, si] if self.wc is not None else np.zeros(cls.shape, np.uint8)
+        natural = np.isin(cls, NATURAL_GROUND) & ~self.embank
+        high = (self.H > BARE_ROCK_ABOVE_M) & ~self.arid        # (a desert's high plain is sand, its hills tan)
+        bare = (wc == 60) & high
+        mapped = cls == G_ROCK                                  # the map's own bare rock, scree, a quarry
+        at = natural & ((slope > HILL_STEEP) | bare)
+        if not at.any():
+            return
+        lut = np.full(256, 0.6, np.float32)
+        for k, v in HILL_GREEN.items():
+            lut[k] = v
+        green = np.where((wc == 60) & ~high, 0.0, lut[wc])          # (bare low down: a desert, a quarry - no grass)
+        if self.sat_green is not None:
+            sg = self.sat_green[sj, si]
+            # (grass in a mountain's shade is dark and grey in the picture: never less than half what WorldCover says)
+            green = np.where(sg >= 0.0, np.maximum(0.03 + 0.92 * sg, np.where(wc == 60, 0.0, 0.5 * green)), green)
+        green = np.where(mapped, np.minimum(green, 0.35), green).astype(np.float32)
+        # a ridge (over the land 15 m round it, +) or a gully (-), in metres
+        r = max(2, int(round(15.0 / self.grid.mpc)))
+        p = np.pad(self.H, r, mode='edge')
+        h, w = self.H.shape
+        ring = sum(p[r + dy:r + dy + h, r + dx:r + dx + w] for dy, dx in
+                   ((-r, 0), (r, 0), (0, -r), (0, r), (-r, -r), (-r, r), (r, -r), (r, r))) / 8.0
+        ridge = np.clip((self.H - ring) / 3.0, -1.0, 1.0)
+
+        def step(a, b):
+            return smoothstep(np.clip((slope - a) / (b - a), 0.0, 1.0))
+        s = step(HILL_STEEP, 1.5)
+        rock = s * (0.92 - 0.77 * green) + (1.0 - s) * (1.0 - green) * 0.42
+        rock = np.where(rock > 0.02, rock + 0.22 * ridge, rock)
+        rock = np.maximum(rock, step(1.1, 1.9))
+        soil = np.clip(1.0 - rock, 0.0, 1.0) * np.clip((1.0 - green) ** 1.5 + 0.15 * s, 0.0, 1.0)
+        # even numbers 0..1 in soft patches (value noise is about normal, its deviation 0.2)
+        n = value_noise(GI, GJ, 15.0, 71) + 0.4 * value_noise(GI, GJ, 5.0, 72)
+        u = 1.0 / (1.0 + np.exp(-1.7 * n / 0.22))
+        is_rock = at & (u < rock)
+        is_soil = at & ~is_rock & (u < rock + soil)
+        is_green = at & ~is_rock & ~is_soil
+        cls[is_green & (mapped | (cls == G_DIRT) | (cls == G_FARM))] = G_GRASS
+        cls[is_soil & (cls != G_SAND)] = G_DIRT
+        cls[is_rock] = G_ROCK
+        cls[is_rock & (slope > 1.1)] = G_CLIFF
+        # trees hold on soil here and there, on rock none
+        self.tree_density[is_soil] *= 0.5
+        self.tree_density[is_rock] = 0.0
+
+    def _snow_and_rock(self, cls, slope, sj, si):
+        """(11/12/2026) The mountains as the satellites see them (ESA WorldCover, 10 m, a year's composite): its
+        "snow and ice" is permanent snow and glaciers - snow, snowy rock on a steep slope, a snowy cliff past that; its
+        "bare / sparse vegetation" high up is rock and scree (12/12/2026: with soil and green in it, _hillside). Only on open land (roads, airfields and pitches keep
+        theirs), on the land use's wandering edge, and no tree on either. Unknown (no WorldCover yet): as it was.
+        (11/12/2026) High up the rock is the mountains' grey (scree, a grey wall) instead of the tan gravel, and the
+        satellite picture's own snow patches (self.sat_snow: bright, neutral to bluish pixels - a cirque's snowfield
+        WorldCover's year composite leaves out) are snow too."""
+        if self.wc is None:
+            return
+        wc = self.wc[sj, si]
+        natural = np.isin(cls, NATURAL_GROUND) & ~self.embank
+        high = (self.H > BARE_ROCK_ABOVE_M) & ~self.arid
+        snow = (wc == 70) & natural
+        if self.sat_snow is not None:
+            snow |= self.sat_snow[sj, si] & natural
+        bare = (wc == 60) & natural & high
+        cls[high & (cls == G_ROCK)] = G_MROCK
+        cls[high & (cls == G_CLIFF)] = G_MCLIFF
+        cls[snow] = G_SNOW
+        cls[snow & (slope > 0.75)] = G_SNOWROCK
+        cls[snow & (slope > 1.1)] = G_SNOWCLIFF
+        self.tree_density[snow | bare] = 0.0
 
     def _land_cover(self, cls, by_kind, sj, si):
         """The map's land use checked against what the satellites see (ESA WorldCover, 10 m): a field polygon only
@@ -2744,6 +3051,8 @@ class _Region:
         for z, flags, pts in water:
             out.append(struct.pack('<fB3xI', z, flags, len(pts)))
             out.append(np.asarray(pts, '<f4').tobytes())
+        # (12/12/2026) the houses' simple bodies, for afar (houses.py); last: what an older reader does not look at
+        out.append(houses.section(self, self.__dict__.get('_plain_houses', {}).get((ox, oy), []), ox, oy))
         return b''.join(out)
 
     def _z_at(self, x, y):
@@ -3125,7 +3434,14 @@ class _Region:
     def _chunk_buildings(self, ox, oy, n, sid):
         size = n * CELL_UNITS
         out = []
+        found = self.__dict__.setdefault('_plain_houses', {}).setdefault((ox, oy), [])
+        del found[:]
         g = self.grid
+        for lm in self.landmarks:
+            if ox <= lm['x'] < ox + size and oy <= lm['y'] < oy + size:
+                z = float(self._z_at(np.array([lm['x']]), np.array([lm['y']]))[0])
+                out.append((sid(lm['name']), KIND_BUILDING, 0, lm['x'] - ox, lm['y'] - oy, z, lm['angle'] % math.tau, 1.0,
+                            (zlib.crc32(lm['name'].encode()) << 8 | 0xFD) & 0xFFFFFFFFFFFFFFFF))
         for b, (cx, cy, L, W, th) in self.brects:
             if not (ox <= b.cx < ox + size and oy <= b.cy < oy + size):
                 continue
@@ -3140,7 +3456,15 @@ class _Region:
             cls = self._classify(b, L, W)
             special = self._apt_pieces(cx, cy, L, W, th) if cls == 'apt' else \
                 self._gas_station(cx, cy, L, W, th, seed) if cls == 'fuel' else None
+            plain = (b, (cx, cy, L, W, th), cls, base_id & 0xFFFFFFFFFFFFFF, seed)     # (12/12/2026) its simple body (houses.py)
+            # (13/12/2026) a big one, or one of several models: one body near too, its objects (the boxes) unseen
+            solid_ok = self.gen.solid and cls not in houses.NOT_SOLID
+            if special and solid_ok and (len(special) > 1 or b.area > houses.SOLID_M2 * g.upm ** 2):
+                self._solid(out, found, plain, special[0][0], base_id, ox, oy, sid)
+                continue
+            plain += (None,)
             if special:
+                found.append(plain)
                 for k, (name, x, y, ang) in enumerate(special):
                     z = float(self._z_at(np.array([x]), np.array([y]))[0])
                     oid = (base_id << 8) | (k & 0xFF)
@@ -3170,6 +3494,7 @@ class _Region:
             name, mx, my = pick
             if urban and name in self.gen.style_models.get('shed', ()) and cls not in ('house', 'farm'):
                 continue                                              # ... nor as the last resort for a high-rise
+            found.append(plain)
             ml, mw = max(mx, my), min(mx, my)
             # a statue in front of a church; a car beside one house in four, a van at one shop in six
             spots = self.__dict__.setdefault('_yard_spots', {}).setdefault((ox, oy), [])
@@ -3210,6 +3535,10 @@ class _Region:
             # a footprint much longer / wider than the model becomes a row (or a grid) of models
             nl = max(1, min(8, int(round(L / ml)))) if L > ml * 1.6 else 1
             nw = max(1, min(4, int(round(W / mw)))) if W > mw * 1.7 else 1
+            if solid_ok and cls not in houses.NOT_SOLID and (nl * nw > 1 or b.area > houses.SOLID_M2 * g.upm ** 2):
+                found.pop()
+                self._solid(out, found, plain[:-1], name, base_id, ox, oy, sid)
+                continue
             ang = th if mx >= my else th + math.pi / 2
             if seed & 1:
                 ang += math.pi
@@ -3231,6 +3560,15 @@ class _Region:
                     out.append((sid(pname), KIND_BUILDING, 0, x - ox, y - oy, z, pang % math.tau, 1.0,
                                 oid & 0xFFFFFFFFFFFFFFFF))
         return out
+
+    def _solid(self, out, found, plain, name, base_id, ox, oy, sid):
+        """A house in one piece: its body (houses.py) and an object for each of its boxes - the game's model `name`, never seen."""
+        b, rect = plain[:2]
+        boxes = houses.boxes(b, rect, self.grid.upm)
+        found.append(plain + (boxes,))
+        for k, (x, y, _, _) in enumerate(boxes):
+            z = float(self._z_at(np.array([x]), np.array([y]))[0])
+            out.append((sid(name), KIND_BUILDING, 0, x - ox, y - oy, z, rect[4] % math.tau, 1.0, ((base_id << 8) | k) & 0xFFFFFFFFFFFFFFFF))
 
     # ---- props of the living town: graves, playgrounds, benches, cars on car parks, at the kerb and in yards
     def _prop_free(self, x, y, road_ok=False, pad_max=0.6, road_max=0.05):
@@ -3473,6 +3811,7 @@ class _Region:
         elev = bilinear(self.H, self.fx(x), self.fy(y))
         # more conifers with altitude (Europe); bushes where the cover is scrub
         conifer_share = np.clip((elev - 450.0) / 700.0, 0.08, 0.92) if gen.style == 'eu' else np.full(len(x), 0.1)
+        arid = self.arid[cj[keep], ci[keep]]
         out = []
         for k in range(len(x)):
             hv = int(h3[k])
@@ -3482,7 +3821,7 @@ class _Region:
             elif dens[k] < 0.16 and (hv & 1):                            # gardens and town green: half are shrubs
                 names = gen.bushes
             else:
-                names = gen.trees_conifer if r < conifer_share[k] else gen.trees_broad
+                names = gen.trees_palm if arid[k] else gen.trees_conifer if r < conifer_share[k] else gen.trees_broad
             name = names[(hv >> 12) % len(names)]
             scale = 0.85 + ((hv >> 20) & 0xFF) / 255.0 * 0.5
             ang = ((hv >> 4) & 0xFFF) / 4096.0 * math.tau
@@ -3538,10 +3877,12 @@ class _Region:
                 if not ok.any():
                     continue
                 q, h = q[ok], h[ok]
+                cs = list(zip(cj[ok].tolist(), ci[ok].tolist()))
                 z = self._z_at(q[:, 0], q[:, 1])
                 for k in range(len(q)):
                     hv = int(h[k])
-                    name = names[(hv >> 13) % len(names)]
+                    pick = gen.trees_palm if self.arid[cs[k]] else names
+                    name = pick[(hv >> 13) % len(pick)]
                     oid = (2 << 60) | ((int(round(q[k][0])) & 0x3FFFFFF) << 26) | (int(round(q[k][1])) & 0x3FFFFFF)
                     out.append((sid(name), KIND_TREE, 0, float(q[k][0] - ox), float(q[k][1] - oy), float(z[k]),
                                 ((hv >> 3) & 0x3FF) / 1024.0 * math.tau, 0.8 + ((hv >> 20) & 0x3F) / 63.0 * 0.3,
@@ -3622,4 +3963,4 @@ def parse(payload):
         pts = np.frombuffer(payload, '<f4', npts * 2, p).reshape(npts, 2); p += 8 * npts
         water.append(dict(z=z, flags=wflags, pts=pts))
     return dict(version=version, flags=flags, cx=cx, cy=cy, n=n, strings=strings, heights=heights, ground=ground,
-                roads=roads, objects=objects, water=water, size=p)
+                roads=roads, objects=objects, water=water, houses=houses.parse(payload, p), size=p)

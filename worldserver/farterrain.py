@@ -85,6 +85,21 @@ class FarTerrain:
                  f'{1000 * (time.perf_counter() - t0):.0f} ms{"" if complete else " (land cover incomplete)"}')
         return heights, cover, complete
 
+    def ground(self, xs, ys, step):
+        """The height of the grids of this step at these world units, as the game draws them: two triangles a cell, the diagonal from
+        its south-west corner (their samples lie on one lattice, whatever chunk a grid is round)."""
+        g = self.s.grid
+        size = max(1, int(step)) * g.chunk_units / g.n
+        x, y = np.asarray(xs, np.float64) / size, np.asarray(ys, np.float64) / size
+        i, j = np.floor(x), np.floor(y)
+        fx, fy = x - i, y - j
+        lat, lon = g.from_units(np.concatenate([i, i + 1, i, i + 1]) * size, np.concatenate([j, j, j + 1, j + 1]) * size)
+        dem = self.world.dem
+        z = dem.zoom_for(g.lat0, size / g.upm * 0.5)
+        elev = np.concatenate([dem.sample(lat[k:k + 200], lon[k:k + 200], z) for k in range(0, len(lat), 200)])
+        a, b, c, d = np.asarray(self.s.gen.z_of(elev), np.float64).reshape(4, -1)
+        return np.where(fx >= fy, a + fx * (b - a) + fy * (d - b), a + fy * (c - a) + fx * (d - c))
+
     def payload(self, ccx, ccy, step, n):
         """R_FARTERRAIN: i32 ccx, i32 ccy, u16 step, u16 n, u8 complete, u32 raw size, zlib(f32 heights[n*n],
         u8 cover[n*n])."""

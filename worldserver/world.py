@@ -17,6 +17,7 @@ import numpy as np
 
 import chunkgen
 import farterrain
+import realbuildings
 import sources
 import worlddata
 import worldgrid
@@ -142,6 +143,8 @@ class World:
         self.vector = sources.VectorTiles(self.cache, self.net, log)
         self.extras = sources.OsmExtras(self.cache, self.net, log)
         self.landcover = sources.WorldCover(self.cache, self.net, log)
+        import satellite
+        self.snowtiles = satellite.SnowTiles(self.cache, self.net, log)     # (11/12/2026) the picture's snow
         self.population = sources.Population(self.cache, self.net, log)
         self.models = chunkgen.Models.load(self.cfg['game_dirs'], log)
 
@@ -182,6 +185,7 @@ class Session:
         # of trees along roads and fields. The ground keeps the player's simple rule (chunkgen._land_cover). A chunk made
         # before its piece has come is made again once it is in (the trees then appear).
         self.data.landcover = world.landcover
+        self.data.snowtiles = world.snowtiles       # (11/12/2026) snow patches high up, from the satellite picture
         self.lock = threading.Lock()
         self.stats = dict(generated=0, from_cache=0, gen_seconds=0.0)
         from collections import OrderedDict
@@ -205,11 +209,20 @@ class Session:
         self.elev0 = round(a_elev / 50.0) * 50.0
         opts = dict(tree_spacing=cfg['tree_spacing'])
         opts.update(options or {})
-        self.gen = chunkgen.ChunkGenerator(self.grid, world.dem, self.data, world.models, self.elev0, opts, world.log)
+        # (12/12/2026) the real buildings round the place (realbuildings.py): the server asks the network, its workers read what it
+        # found; what they are is a part of the chunks' name - a chunk made without them is not theirs
+        self.buildings = []
+        if opts.get('buildings', True):
+            try:
+                self.buildings = realbuildings.around(world, self.grid, ask=not world.extras.offline)
+            except Exception as ex:
+                self.log(f'real buildings: none here ({ex!r})')
+        self.gen = chunkgen.ChunkGenerator(self.grid, world.dem, self.data, world.models, self.elev0, opts, world.log, real=self.buildings)
         self.spawn_z = self.gen.z_of(self.spawn_elev)
         layers = ''.join(k[0] for k in ('buildings', 'trees') if not opts.get(k, True))   # '' = all on (old caches)
         self.cache_parts = ('chunks', self.grid.key, f'v{chunkgen.GEN_VERSION}_e{int(self.elev0)}_t{int(opts["tree_spacing"])}'
-                            + (f'_no{layers}' if layers else ''))
+                            + (f'_no{layers}' if layers else '') + ('_s' if opts.get('solid') else '')
+                            + (f'_b{zlib.crc32("".join(b["code"] for b in self.buildings).encode()):08x}' if self.buildings else ''))
         self.far = farterrain.FarTerrain(self)      # the horizon (M_FARTERRAIN)
         # the chunk cache under its limit (config chunk_cache_gb), this place kept; on a thread: it walks the disk
         limit = float(cfg.get('chunk_cache_gb', 8.0)) * 2**30

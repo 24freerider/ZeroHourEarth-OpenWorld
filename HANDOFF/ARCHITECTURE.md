@@ -93,7 +93,7 @@ Data sources (`sources.py`), all cached under `cache\`:
 |---|---|---|
 | Water | `rebuildWater`, `g_gxStreamWaterLookup` | Its own `PolygonTrigger` chain (`g_gxStreamWaterFirst`). A ford is drawn but ignored by the logic. |
 | Roads | `rebuildRoads` → `W3DRoadBuffer::loadStreamRoads` | Points prepared on the network thread (welder, RDP). Clipped at craters. |
-| Bridges | `rebuildBridges` | Splits into straight spans and builds the 12 nearest (pathfinder layer limit). Width via `W3DBridge::setWidth`. |
+| Bridges | `rebuildBridges` | Splits into straight spans and builds 12 (pathfinder layer limit): the nearest, in an arena those over water first. The rest are models alone (`streamSetBridgeModels`). Width via `W3DBridge::setWidth`. |
 | Trees | `rebuildTrees` | `W3DTreeBuffer` only, no game objects. OFF / OPTIMIZED / UNLIMITED (32k). |
 | Zombies | `zombieStart`, `zombieUpdate`, `zombieSpawn`, `drawZombieHud` | 3–8 per house (hash of the house id), never refilled. 500 start money, 2 per kill. Only in `…Z` maps. |
 | Arrow driving | `driveWithKeys` | Direct car control from the Humvee's locomotor. The turret attacks the nearest enemy (`aiAttackObject`). **The turret still looks frozen** (KNOWN_ISSUES). |
@@ -108,3 +108,17 @@ Data sources (`sources.py`), all cached under `cache\`:
 - The Humvee gets `OCLSpecialPower ModuleTag_EARTH_Nuke` (`SuperweaponNeutronMissile`, `StartsReady = Yes`), with the
   button `EARTH_Command_Nuke` in slot 10.
 - The nuke is 3× the patch values: reach 630, Blast6 10500/900, scorch 960, `ReloadTime = 0`, no public timer.
+
+## Houses in one piece, the sights, the flight (13/12/2026; protocol 19, GEN_VERSION 69)
+
+- `worldserver/houses.py`: the HSE1 section at the end of a chunk's payload has every house's body (footprint, height,
+  wall, roof, colours). A SOLID one (over 700 m2, or one that took several game models; not churches, petrol stations,
+  hangars) also has 1-12 boxes. `chunkgen._solid` sends one game object a box (id = house id << 8 | box).
+- Engine: `createQueued` gives such an object its box (`setGeometryInfo`), more health, no shadow and
+  `DRAWABLE_STATUS_GX_SOLID`: it is never drawn (`RTS3DScene::Visibility_Check`), and `castRay` meets its box.
+  `GXFarHouses` draws the body near and far; one fallen box takes the whole house, and its rubble stays
+  (`lookForFallen`). Skirmishes and `.gxa` arenas still get the game's houses (`opts['solid']` off).
+- `worldserver/sights.py`, message 23 SIGHTS -> 120: up to 60 named places within 18 km (real buildings, `famous.py`).
+- `GXWorldStream::flightFrame` (each drawn frame): over the clouds (`m_aloft`) the window stands still and the camera goes
+  up to 20 km out of it; once it rests there (`m_jumpWanted`) the window moves in one jump. `flyTo` is a click on a name.
+  `GXHorizon::setGate` holds the zoom over the clouds until the 9 x 9 chunks under it are in (`drawLoading`), 25 s at most.

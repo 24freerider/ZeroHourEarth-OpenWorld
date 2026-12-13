@@ -416,3 +416,10 @@ by bolo uložiť diel bez ihrísk (navždy) – to je rozhodnutie pre majiteľa,
   a najväčšia obec). Odrezané hráčove platí polovicu; odrezané nepriateľské nedáva zálohy ani posily. Mapa: žltý
   blikajúci rámček, „CUT OFF“. Overené: pád stanice Breznička odrezal 14 miest, príjem $2291 -> $1316.
 - (Výroba v základni, keď je kamera pri fronte: vyriešené vreckom, 858889d.)
+
+### Budovy v jednom kuse, mená stavieb, LOADING v oblakoch – 13/12/2026 (zostavené, v hre NEOVERENÉ)
+
+- Server overený mimo hry (Petržalka, Staré Mesto, New York, Bratislava, Paríž, Spiš); engine je len zostavený.
+- Jednodielne budovy nemajú tieň a v skirmishi sa ešte nepoužívajú (arény majú vlastné súbory).
+- Mená ukazujú len miesta do 18 km; na vzdialené slávne miesta slúži TRAVEL.
+- Mosty: urobí ich ChatGPT podľa odovzdávacieho dokumentu, ktorý sa napíše po teste majiteľa.

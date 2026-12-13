@@ -139,6 +139,23 @@ class LivePool:
             self.ok = False
             return None
 
+    def share(self, fn, jobs, done=None):
+        """fn(*job) of every job, on the workers: the results in their order, or None when the pool is gone (the caller
+        does them itself then). done(n): so many are in. fn: a module's own function (the workers import it)."""
+        if not self.ok:
+            return None
+        try:
+            waiting, out = [self.pool.submit(fn, *job) for job in jobs], []
+            for w in waiting:
+                out.append(w.result())
+                if done is not None:
+                    done(len(out))
+            return out
+        except (cf.CancelledError, cf.process.BrokenProcessPool, RuntimeError) as ex:
+            self.log(f'live chunks: the pool is gone ({type(ex).__name__})')
+            self.ok = False
+            return None
+
     def close(self):
         self.ok = False
         try:

@@ -760,3 +760,355 @@ Rieši body 1 až 3 z položky 52. Zmenil sa len `worldserver/skynuke.ini`, engi
 - **Návrat:** `GXRenderer = classic` v `game\userdata\Options.ini`. Je to aj v README.
 - **Majiteľov Options.ini** je prepnutý. Záloha je `Options.ini.bak-classic`.
 - **Prvé spustenie** natívneho renderera trvá asi o 25 s dlhšie, kým si pripraví shadery.
+
+## 62. Výkon logiky, mriežky na poliach, spomalenie, krátery všade (6. 12.)
+- **Meranie logiky:** nové `ZHE_LOGICPROF=1` (`GXLogicCost.h`, `GameLogic::update`). Každú sekundu vypíše riadky `[ZHELOGIC]`:
+  - rozpis kroku logiky (stream, scripts, modules, ai, partition, destroy);
+  - 10 najdrahších modulov a 10 najdrahších typov objektov.
+  - Zapína ho spúšťač `Play OpenWorld - test vykonu.cmd`.
+- **Prázdne domy spia** (`GarrisonContain::gxCanSleepEmpty`, `gxWakeForActivity`, `OpenContain::addToContain`, `onObjectWantsToEnterOrExit`):
+  - Prázdny dom bez čakajúcich, bez zatvárajúcich sa dverí a bez záblesku streľby vráti `UPDATE_SLEEP_FOREVER`. Zobudí ho, keď niekto vchádza alebo chce vojsť; pred zobudením dobehne `monitorConditionChanges`.
+  - Platí len vo World Exploration (bez multiplayeru a bez CRC).
+  - FrontLine Sliač: GarrisonContain 2,5 → 0,08 ms, logika 9,5 → 4,6 ms na krok, krokov logiky 38 → 60 za s, FPS medián 14,9 → 22,7.
+- **Mriežky na poliach** (spôsobila ich položka 51):
+  - Mriežka atlasu má krok 72 texelov (64 + 8). Od mip úrovne 4 sa texel delí medzi okraje dvoch tried, takže šev každej dlaždice nabral farbu suseda. Na vzdialených poliach to dávalo čiaru pri každom opakovaní dlaždice, viditeľnú v smere pohľadu (anizotropia).
+  - Pokus: `kGxAtlasLevels` = 4 (úrovne 0 až 3). Majiteľov test ukázal, že čiary ostali.
+  - Stav: `kGxAtlasLevels` = 3, teda presne ako pred položkou 51. Čiary by mali zmiznúť, ale vrátilo sa moaré v diaľke.
+    Treba ho riešiť inak a overiť v hre, napríklad posunom LOD, slabnutím detailu do priemernej farby triedy podľa
+    vzdialenosti v pixel shaderi, alebo väčším okrajom `TILE_OFFSET`.
+- **Spomalenie** (`GXUnitView::slowMotion`): Shift + pravé tlačidlo v lietadle spomalí logiku na 1/3, nábeh aj návrat za 0,25 s reálneho času. Používa časovú mierku logiky z FramePacer. Spomalenie z atómovky má prednosť.
+- **Krátery všade:**
+  - Prepínač CRATERS sa presunul do záložky DEV. `cratersOn()` už nevyžaduje pevné okno.
+  - Pri posune sa prepočíta front kráterov a bunky pre pathfinder.
+  - Hlina kráteru sa ukladá cez `earthSave`, takže chunk prinesený späť ju má.
+  - Bežné skirmish mapy krátery nemajú.
+- **Vulkan je predvolený** (položka 61, commit 9054c56).
+- Netestované v hre: krátery pri posune sveta, mriežky po oprave, spomalenie, posádky v uspávaných domoch a atómovka do mesta.
+
+## 63. Mriežky nespôsobila položka 51; drobné vzdialené modely sa nekreslia (11. 12.)
+- **Mriežky:** majiteľov test ukázal, že ostali aj s pôvodnými 3 mip úrovňami, takže položka 51 nie je príčina.
+  - Podozrenie: anizotropia 16× (`d3d9.samplerAnisotropy`), ktorú DXVK vnucuje aj samplerom terénu. Čiary sú len vodorovné, teda pozdĺž pohľadu.
+  - Pri šikmom pohľade berie 16 vzoriek pozdĺž pohľadu, preskočí 4-texelový okraj triedy v atlase a siahne do suseda.
+  - Overenie bez kódu: v Nastaveniach prepnúť filtrovanie na trilineárne. Ak čiary zmiznú, oprava je obmedziť anizotropiu len pre zem (napr. 4×).
+  - `kGxAtlasLevels` ostáva 3; moaré sa vrátilo.
+- **Drobné vzdialené modely** (`GxTinyCull` vo `W3DScene.cpp`, `RTS3DScene::Visibility_Check`):
+  - Model, ktorého obalová guľa by mala na obrazovke polomer pod 1 px (`ZHE_SMALLCULLPX`), sa nekreslí. Ide o domy, ploty a rekvizity pozorované z výšky.
+  - Vybrané jednotky sa kreslia vždy, rovnako modely bez drawable (terén, horizont).
+  - Platí len vo World Exploration. Prepína sa v DEV záložke tlačidlom SKIP TINY FAR OBJECTS (`GXWorldSettings::smallCull`, predvolene zapnuté) alebo cez `ZHE_SMALLCULL=0|1`.
+  - Cena: jedna štvorcová vzdialenosť na viditeľný model.
+  - `ZHE_DRAWLOG=1` pridá riadok `[ZHECULL] tiny=… of=…` (priemer za snímku).
+  - Dôvod: 6. 12. išlo okolo 4 900 draw calls na snímku.
+- Netestované v hre: tlačidlo, úspora a to, či niečo dôležité nemizne.
+- **Výsledok testu z 11. 12.** (`logs\perf-20261211-1534.txt`): pri 1 px sa vynechalo len 0 až 388 z 1 700 až 11 300 modelov za snímku, teda do 3,5 %. Snímka mala medián 57 ms.
+  - Pri hranici 1 px skoro nič neubudne. Treba vyskúšať `ZHE_SMALLCULLPX=2` až `3`, alebo zvoliť iný prístup (vzdialenosť podľa druhu objektu).
+- **Test čiar:** `game\userdata\Options.ini` má `TextureFilter = Trilinear` a `GXTextureFilterPicked = yes` (záloha je `Options.ini.bak-aniso`). Po teste treba zálohu vrátiť.
+
+## 64. Sneh a skaly v horách podľa satelitu (11. 12.)
+- Majiteľ chcel mať Alpy a Everest pokryté snehom a skalami podľa satelitu, nie podľa OSM.
+- Zdroj: ESA WorldCover (ročný súhrn, 10 m), ktorý sa už sťahoval pre stromy.
+  - Trieda 70 (sneh a ľad) dáva `SnowType5`, na svahu nad 0,75 `RocksMediumType1Snow` a nad 1,1 `CliffMediumType15snow`.
+  - Trieda 60 (holá zem) nad 1 200 m n. m. dáva `RocksMediumType1`.
+  - Platí len na prírodnej zemi (`NATURAL_GROUND`), bez stromov.
+  - Nové triedy sú `chunkgen._snow_and_rock`, indexy 15 až 17. Textúry sú z `Terrain.big` hry a majú 256 px (`GROUND_CLASS_TILES` = 4×4 dlaždice).
+- `worldmap.py`:
+  - nové triedy berú veľkosť z `GROUND_CLASS_TILES`;
+  - `ensure()` pregeneruje mapu, ktorej paleta nie je aktuálny `GROUND_CLASSES` (`palette_current`). Všetkých 23 máp je pregenerovaných.
+- Engine: poradie prelínania (`kOrder` v `GXWorldStream.cpp`) je zasnežený útes 12, zasnežená skala 22, sneh 65.
+- `GEN_VERSION` je 63 (letisková session to vie).
+- Offline test (bez švov):
+
+  | Miesto | Výsledok |
+  |---|---|
+  | Jungfraujoch | 71 % sneh, 10 % zasnežená skala, 17 % zasnežený útes |
+  | Everest | 27 / 29 / 43 % |
+  | Dolomity, Sella | 75 % skala |
+  | Lauterbrunnen (les) | bez zmeny |
+
+- Netestované v hre.
+
+## 65. Veže cudzieho terénu v Tatrách: uložená zem sa prenášala do ďalšej hry (11. 12.)
+- **Čo majiteľ videl:** v Tatrách (49.15, 20.0) stáli vysoké obdĺžnikové bloky s poliami navrchu, pri nich čierne diery a pukliny na okraji okna.
+- **Príčina:** `m_earthEdits` (chunky upravené dozérom a krátermi, `earthSave`) sa ukladal podľa čísla chunku a nikdy sa nemazal.
+  - Nová hra na inom mieste preto dostala na rovnaké čísla chunkov zem aj výšky z predchádzajúcej hry (Banská Bystrica, iná `elev0`).
+  - Log: hneď po `session at 49.15,20.00` sa objavilo 92× `earthworks: chunk … streamed in again`.
+  - Od položky 62 to bolo oveľa častejšie, lebo `earthSave` ukladá aj každý kráter.
+- **Oprava:** `dropChunks()` maže `m_earthEdits`. Volá sa pri každej novej hre, zrušení aj odpojení.
+- Zostavené a nainštalované (11. 12., 18:41). Treba overiť, či čierne miesta pri strmých horách zmizli s blokmi, alebo idú od horizontu.
+
+## 66. Sivá horská skala a snehové fľaky zo satelitnej fotky (11. 12., majiteľ: „sniežik tam, kde je bielšia textúra“)
+- **Zistenie:** v Tatrách je väčšina bielej plochy na satelite (EOX Sentinel-2 2023, leto) svetlá žula a suť. Skutočný sneh je len v zatienených kotloch, okolo 0,1–0,3 % pixelov.
+  - Hory zblízka pôsobili hnedo, lebo skala bola púštny štrk `RocksMediumType1`.
+- **Sivá skala:** nad 1 200 m (`BARE_ROCK_ABOVE_M`) je skala `RocksType2` (sivá suť, `G_MROCK`) a útes `CliffMediumType9` (sivá stena, `G_MCLIFF`).
+  - Týka sa holej zeme z WorldCover aj skaly a útesu zo sklonu.
+  - Engine `kOrder`: sivý útes 11, sivá suť 21.
+- **Sneh zo satelitu:** `satellite.SnowTiles`. Používa tie isté dlaždice z14 ako horizont (`cache/sat/2023/14/x/y.jpg`, približne 9 KB jedna).
+  - Pixel je sneh, keď je jasný (lum > 175), neutrálny (max − min < 40) a nie teplý (b ≥ r − 4). Osamelý pixel sa zahodí (väčšina 3 × 3). Okraje sú vyhladené bilineárne.
+  - Pýta sa len pre bunky nad 1 400 m (`SAT_SNOW_ABOVE_M`), kde WorldCover hlási bez dát, kroviny, trávu, holú zem, sneh alebo mach (`SAT_SNOW_COVER`).
+  - Nečaká. Chýbajúca dlaždica sa stiahne na pozadí (4 vlákna) a chunk ostane neúplný, ako pri WorldCover. Celé Vysoké Tatry sú asi 400 dlaždíc (3–4 MB).
+  - Prah je odskúšaný na fotkách:
+
+    | Miesto | Sneh |
+    |---|---|
+    | Tatry | 0,1 % |
+    | Sella (vápenec) | 2,4 % |
+    | Triglav | 4,5 % |
+    | Jungfrau | 35 % |
+
+- Paleta má 20 tried. `GEN_VERSION` je 64. Všetkých 23 základných máp je pregenerovaných a skopírovaných do `game/Maps`. Engine je zostavený a nainštalovaný.
+- Offline test (chunky 5 × 5, švy v poriadku):
+
+  | Miesto | Výsledok |
+  |---|---|
+  | Tatry 49.180, 20.088 | suť 59 %, sivá stena 39 %, sneh 0,6 % |
+  | Tatry 49.166, 20.134 | suť 41 %, sivá stena 57 %, sneh 1 % |
+  | Jungfrau | sneh 73 %, zasnežená skala 8,5 %, zasnežený útes 17 % |
+  | Sella | suť 74 %, sivá stena 22 %, sneh 2,9 % |
+  | Banská Bystrica | bez zmeny |
+
+  - Jeden objekt na hrane chunku sa v Banskej Bystrici líši medzi generovaním po jednom a po oblasti. Je to starší jav, so snehom ani zemou nesúvisí.
+- Netestované v hre.
+- Licencia: satelitná fotka je CC BY-NC-SA (nekomerčne), rovnako ako horizont.
+
+## 67. Satelitné polia: farba poľa zo satelitu, zblízka zrno textúry (11. 12., prepínač v DEV)
+- **Majiteľov nápad:** na poliach satelitná fotka namiesto textúry, zblízka textúra, prepínač v DEV.
+- **Princíp:** farba zo satelitu × detail textúry, ako v leteckých simulátoroch. Žiadny nový shader ani nové sťahovanie.
+  - Druhý prechod remastrovanej zeme (MULT) násobí zem vrstvou „macro variation“ (`t3`, premietaná podľa polohy vo svete).
+  - Keď je prepínač zapnutý, `t3` je farebná mapa 1024 × 1024 (`TerrainTex.cpp`, `GXGround_Sat*`, 4 mipy):
+    - na poli `macro' = satelit / (2 × priemer textúry poľa)`, takže výsledok je textúra × satelit / priemer: farba poľa zo satelitu a zrno z textúry;
+    - inde je to hodnota samotnej macro variation (`GXGround_MacroAt`), teda bez zmeny.
+  - Mapa sa opakuje každých 1024 texelov (1 bunka na texel, pri okne 25 chunkov 2 bunky). Okno sa do nej vždy zmestí.
+    - Chunk sa zapíše raz, keď príde (`satFieldChunk`, 24 chunkov za snímku). Posun okna mení len posun mapy (`GXGround_SatOrigin`).
+  - Satelit: obrázok úrovne 0 horizontu (2048 px na ~10 km, 5 m/px, Sentinel-2 má 10 m), len kompletný. Bez horizontu sa použije minimapa.
+  - Pole je trieda `SandType1` (chunkgen `G_FARM`). Jej priemernú farbu dáva `streamTextureClassColor`.
+- **Prepínač:** DEV, „SATELLITE FIELDS“ (`satFields`, predvolene zapnutý), premenná `ZHE_SATFIELDS=0|1`.
+- **Limity:**
+  - Funguje len s remastrovanou zemou (predvolená).
+  - Keď guvernér vzhľadu v ťažkej bitke prepne na krok 1 (`MULT_LITE`), polia majú na chvíľu pôvodnú farbu.
+  - Kráter na poli ešte nesie farbu poľa (zafarbenie popola).
+  - Satelit má zapečené tiene kopcov, svah poľa môže byť trochu dvakrát tieňovaný.
+- Výkon: jedna textúra namiesto inej v tom istom prechode, zápis chunku asi 1 000–4 000 texelov. Pamäť 4 MB a mipy. Rovnaké na všetkých platformách.
+- Zostavené a nainštalované (11. 12., 19:59). Netestované v hre.
+
+## 68. Stromy až po okraj okna (11. 12., majiteľ: „v diaľke nevidno stromy“, okno 4 × 4 km)
+- **Príčina:** režim TREES: OPTIMIZED kreslil najviac 12 000 stromov a bral ich od kamery. Okno ich malo 27 321, takže od ~1 km ďalej bolo holo.
+- **Oprava** (`GXWorldStream.cpp` `rebuildTrees`, `GXWorldStream.h`):
+  - Na PC je predvolený **UNLIMITED** (`kTreesUnlimitedDefault`), na iPade ostáva OPTIMIZED.
+  - OPTIMIZED už stromy neodstrihne. Vzdialené chunky rovnomerne preriedi, toľko, koľko treba (každý tretí a viac).
+  - Preriedený strom je o 12 % väčší za každý krok riedenia, najviac 1,4×, aby les z diaľky ostal zapojený.
+- Limit: viac stromov stojí GPU aj CPU (kopírovanie do bufra). Treba zmerať FPS v teste výkonu.
+
+## 69. Príprava sveta pred vstupom do hry (11. 12., majiteľ: „aby to predpripravilo a písalo, čo robí“)
+- **Hra čaká na celé okno:** všetky chunky musia byť kompletné (nekompletné si pýta znova každých 8 s) a horizont hotový.
+  - **START NOW** (tlačidlo START sa premenuje) pustí do hry, len čo je v pamäti stred (9 × 9 chunkov). Zvyšok dôjde počas hry ako doteraz.
+  - Poistky: najviac 180 s od stredu, alebo 45 s bez pokroku (napr. nedostupný Overpass).
+  - `ZHE_FULLPREP=0` vráti pôvodné správanie.
+- **Protokol 12** (`server.py`):
+  - `WARM` (17): hra pošle presne tie mriežky a satelitné snímky horizontu, ktoré si po štarte vypýta. Server ich spraví hneď a podrží, kým si o ne hra nepovie.
+  - `STATUS` (115): server každú pol sekundu hlási, čo robí (chunky v práci a čakajúce, ktorá úroveň horizontu a snímok).
+  - `WARM` s n = 0: hra je v hre, správy STATUS prestanú.
+- **Text v menu:** „Preparing the world: 412 of 625 chunks (37 wait for map data), horizon 7 of 10. Now: the satellite picture 20 km round (2048 px)“. Pred automatickým štartom ukáže odpočet.
+- **Načítavacia obrazovka:** riadok vľavo hore (`GXLoadScreenWorldLine`, `LoadScreen.cpp`) ukazuje kroky vkladania sveta: „Laying the ground: 300 of 625“, mosty a cesty jednotiek, terén, farby, cesty, horizont, budovy, stromy. Pás postupu ide 93 → 99.
+- Log „world applied“ má rozpis časov (chunks, bridges and paths, drawn terrain, look, town). Dôvod: 625 chunkov raz trvalo 1,6 s, inokedy 228 chunkov 6,6 s, takže zdržanie nie je v samotných chunkoch. Zrýchlenie až podľa nameraného rozpisu.
+- **Test bez hry** (`preptest.py`, okno 9 × 9, Banská Bystrica):
+  - Horizont so satelitom pre 5 úrovní pripravený za 9,2 s, súbežne s chunkami.
+  - Celé okno za 11 s.
+  - Horizont po štarte prišiel za 3–13 ms (predtým sekundy).
+  - Po `WARM 0` neprišla žiadna STATUS správa.
+- Starý server s novou hrou: príprava funguje, len bez horizontu a textu servera. Nový server so starou hrou: STATUS sa neposiela.
+- Výstup chunkov sa nezmenil, `GEN_VERSION` ostáva 64.
+
+## 70. Výška korún lesa na horizonte (11. 12.)
+- `GXHorizon.cpp` `buildVertices`: zalesnená vzorka horizontu (WorldCover 10, mangrovy 95) je vyššia o 20 m, vynásobené podielom stromov v okolí (1-2-1).
+- Hrebene majú hrubý obrys korún, okraj lesa schod. Z diaľky to vyzerá ako les, nie zamat.
+- ~~`ZHE_CANOPY=0` funkciu vypne.~~ **Od 12. 12. je predvolene vypnutá, zapína ju `ZHE_CANOPY=1`.** Dôvod (majiteľ: „lesy v pozadí sú zlé, ničia dojem a bugujú výhľad“): zdvihnutý horizont vytŕčal pri švíku nad kopce okna. Boli z toho tmavozelené plachty s ostrou hranou. Výkon: nič, mení len výšky vrcholov na pracovnom vlákne.
+- **Bod B (sprajty stromov 2–5 km) ešte nie:** horizont sa kreslí bez hĺbky, poradím krúžkov. Stromy by sa museli prekladať s krúžkami terénu, inak by presvitali cez kopce. To je ~250 draw callov namiesto 1–2. Čaká na rozhodnutie majiteľa.
+
+## 71. Dózer: režim STRUCTURES (11. 12.)
+- Nad pásom TERRAIN je druhý riadok **STRUCTURES**. Ukáže sa, keď je vybraný dózer alebo robotník.
+- Obsahuje 7 civilných budov hry: TOWER $400, WATCHTOWER $300, BUNKER $600, SANDBAGS $50, TENT $150, HANGAR $1000 a WATER TOWER $200.
+- Tlačidlo ukáže meno a cenu. Ak chýbajú peniaze, je sivé a cena červená. Popis s dobou stavby sa ukáže pri myši.
+- Klik vloží budovu na kurzor ako tlačidlo príkazového panela (`placeBuildAvailable`). Dózer ju postaví: peniaze, čas, pokračovanie po prerušení aj predaj.
+- **Definície:** `worldserver/structures.ini` → `worldmap.COMMON_INI` → map.ini každého variantu. Sú to prekrytia (ObjectReskin + Object `EARTH_Struct*`), takže herné INI a jeho CRC ostávajú nezmenené.
+  - Vlastnosti: KindOf STRUCTURE, BuildCost, BuildTime, VisionRange, väčšie HP tam, kde mal civilný model 1 HP.
+  - Príkazové sady: Vystúpiť pre každého obyvateľa, Evakuovať, Stop, Predať.
+- **Engine:** `BuildAssistant::isPossibleToMakeUnit` vo World Exploration dovolí dózeru (KINDOF_DOZER) postaviť `EARTH_Struct*`, aj keď ich jeho príkazová sada nemá. Predpoklady, limity a peniaze platia ako pri každej stavbe. Iné mapy fungujú ako predtým.
+- Riadok v `GXTerrainWork`: `buildRect`, `drawBuildRow`, `placeStructure`. Pri viacerých vybraných jednotkách ostane vybraný len stavajúci dózer, lebo logika stavia s jediným objektom výberu.
+- **Posun okna (`parkObjects`) opravuje tri chyby, ktoré platili pre všetky jednotky:**
+  - Budova alebo transport mimo okna sa zničí a neskôr vytvorí znova. Doteraz sa pritom zničila aj posádka. Teraz sa posádka uloží (`ParkedUnit::riders`) a po návrate je znova vo vnútri.
+  - Nedokončená budova sa doteraz vrátila hotová s 1 HP. Teraz sa vráti ako lešenie s rovnakým percentom a ľubovoľný dózer ju dostavia.
+  - Predávaná budova sa už neparkuje. Predaj dobehne mimo mapy a peniaze prídu.
+- **Limity:**
+  - Civilné modely nemajú stavebnú animáciu, budova sa ukáže celá a rastú jej len HP.
+  - Vrecia s pieskom sa kladú po kuse. LINEBUILD engine stavia naraz a zadarmo, preto sa nepoužil. Ťahanie múru by potrebovalo vlastnú frontu stavieb.
+- Výstup chunkov sa nezmenil, `GEN_VERSION` ostáva 64. Všetkých 23 map.ini sa pregeneruje pri ďalšom otvorení, lebo `structures.ini` je novší.
+
+## 72. Dózer: režim ROAD – cesty hráča (12. 12.)
+- **Tlačidlo ROAD:** pás TERRAIN má piate tlačidlo ROAD.
+  - Prvý klik: GRAVEL, nová štrková cesta.
+  - Druhý klik: ASPHALT, vyasfaltuje vlastnú štrkovú cestu.
+  - Tretí klik nástroj odloží.
+  - Koliesko myši nástroj neberie: ostáva kamere, aby sa dala klikať dlhá trasa.
+- **GRAVEL:** trasa sa klikne bod po bode.
+  - Klik znova na posledný bod alebo Enter cestu postaví. Pravé tlačidlo vráti posledný bod. Shift zaradí stavbu do fronty.
+  - Konce trasy sa do 8 m prichytia na cestu: najprv na koniec hráčovho úseku, inak na cestu sveta (`terrainRoadSnap`, bez železníc a mostov).
+  - Rohy sa zaoblia na 15 m, po krokoch najviac 9°. Stavač ciest kreslí zatáčku pod 27° hladko.
+  - Náhľad: zelená = terén ostáva, žltá = výkop alebo násyp, červená = viac ako 6 m.
+  - Trasa sa odmietne pri červenom úseku, cez vodu (mosty ešte nie), cez budovu a nad 1,5 km. Ploty a kríky (CLEARED_BY_BUILD) trasu neblokujú, pri stavbe zmiznú.
+  - **Profil telesa:** priemer najvyššieho profilu, ktorý nikde nie je nad terénom, a najnižšieho, ktorý nikde nie je pod ním, oba so stúpaním najviac 12 %. Takže stúpanie ostáva do 12 % a výkop sa zhruba vyrovná s násypom. Konce sú na úrovni terénu.
+  - **Úseky:** cesta sa delí na úseky asi 30 m. Úsek sa zaplatí, keď sa začne ($15 za 10 m). Bez peňazí čaká s hlásením. Nedokončený úsek peniaze vráti.
+  - **Postup úseku:** najprv teleso (bunky ako pri LEVEL a RAMP, svahy tým širšie, čím hlbší výkop alebo násyp). Potom dózer jazdí sem a tam a kladie štrk rýchlosťou 2,5 m/s (robotník 40 %). Nakoniec sa úsek nakreslí.
+- **ASPHALT:** klik na vlastnú štrkovú cestu. Vyasfaltuje sa celá, po úsekoch od konca bližšie k dózeru, za $30 za 10 m, rýchlosťou 1,5 m/s.
+- **V (radlica):** kláves R pridáva po WALL aj ROAD.
+  - Teleso sa robí ako pri RAMP, so stúpaním 12 % (Q / E mení o 2 %).
+  - Stopa dózera: bod každých 6 m, na rovinke sa len posúva.
+  - Každých 30 m sa položí úsek štrku za $15 za 10 m. Bez peňazí sa teleso vykope, ale štrk nepoloží. Po pustení tlačidla sa položí zvyšok.
+- **Kreslenie:**
+  - Cesty hráča sú v `GXWorldStream::m_playerRoads` v absolútnych súradniciach. `rebuildRoads` ich pridá k cestám sveta ako GravelRoad a TwoLane, aj keď sú cesty sveta vypnuté.
+  - Krátery a výkopy ich prerušia ako cesty sveta.
+  - Teleso vlastnej cesty cesty neprerušuje (`terrainFinish(..., cut = FALSE)`).
+  - Nový úsek zmaže stopy výkopov pod sebou (`fresh`), takže starší pad z LEVEL ho neprerušuje.
+- **Rýchlosť:** `GXWorldStreamInterface::roadSurfaceAt` číta tabuľku buniek: 4/5 šírky textúry, bez výkopov a kráterov.
+  - `Locomotor::locoUpdate_moveTowardsPosition` z nej nastaví `m_gxRoadScale`:
+
+    | Pohon | Štrk | Asfalt |
+    |---|---|---|
+    | Kolesá | ×1,25 | ×1,40 |
+    | Pásy, vznášadlo | ×1,10 | ×1,15 |
+    | Pechota | ×1,05 | ×1,10 |
+
+  - Platí pre jednotky všetkých strán, len vo World Exploration a len na cestách hráča.
+  - Mimo WE a mimo ciest je násobok 1. Nie je v CRC ani v uložení.
+- **Len pre jednu hru:** server ani uloženie o cestách hráča nevedia, `dropChunks` ich zmaže.
+  - **Oprava:** `m_earthCut` a `m_earthFelled` sa doteraz nemazali medzi hrami. Pri ďalšej hre na inom mieste preto chýbali cesty a stromy tam, kde v minulej hre boli terénne úpravy.
+- **Výkon:**
+  - Náhľad trasy sa počíta každých 5 snímok, do 600 vzoriek.
+  - Tabuľka buniek sa prestavuje len pri zmene.
+  - V Locomotore je jedno vyhľadanie na idúcu pozemnú jednotku.
+  - Prekresľovanie ciest beží na pracovnom vlákne ako doteraz.
+- **Stav:** build a staging prešli (11. 12. 23:57). Výstup servera sa nemení, `GEN_VERSION` ostáva 64.
+- **Test majiteľa (12. 12., radlica vo V, 2 cesty, asfalt):** „cesty nie sú pekné, sú nad terénom, terén pod nimi musí byť hladký a cesta dokonale naviazaná“. Príčiny:
+  - `W3DRoadBuffer` (`loadFloat4PtSection`) dáva vrcholu výšku `getMaxCellHeight`, teda najvyšší zo 4 rohov políčka. Potom celý prierez stĺpca zrovná na maximum. Teleso bolo rovné len o 4 jednotky širšie než cesta (polovica 17,5 + 4), takže rohy políčok pod okrajom cesty siahali do svahu a dvíhali celú cestu.
+  - Radlica ROAD robila teleso ako RAMP podľa výšky dózera v každej snímke, takže bolo hrbolaté.
+  - Celý výkop sa farbil hlinou s rozstrapkaným okrajom.
+- **Oprava (12. 12.):**
+  - `roadBedHalf` = polovica širšej cesty + 1,5 políčka (32,5 jednotky). To pokryje rohy políčok aj pri ceste šikmo k mriežke.
+  - **Radlica:** pri každom úseku `GXTerrainWork::gradeRoad` dorovná teleso:
+    - stanice každú polovicu políčka;
+    - výška stanice = priemer terénu naprieč telesom, aby výkop vyvážil násyp;
+    - 3× kĺzavý priemer na 25 m;
+    - stúpanie radlice (Q/E) cez obálky U a L;
+    - začiatok pripnutý na výšku konca predošlého úseku, koniec na terén, ak sa napája na cestu;
+    - naprieč rovné, svahy zmäkčené do krajiny;
+    - zapíše sa naraz a jednotky ostanú na zemi.
+  - **Klikaná trasa:** hotové teleso sa zapíše presne na cieľ, bez zvyšku `kDone`.
+  - **Hlina:** výkop cesty sa už nefarbí (`terrainFinish` farbí len pri `cut`). Položený úsek dostane rovný pás hliny len pod cestou: `paintRoadBand` → `GXTerrainHost::terrainPaint` → `GXWorldStream::paintDirt(..., ragged = FALSE)`.
+  - Zostáva: na stúpaní pláva cesta najviac stúpanie × políčko (pri 12 % ~0,3 m). Tak je to v `getMaxCellHeight` aj pri cestách sveta.
+  - Build prešiel. Staging čaká, kým majiteľ zavrie hru. **V hre netestované.**
+
+## 73. Ostnatý drôt: WALL + WIRE a riadok STRUCTURES (12. 12.)
+Majiteľ: „niektoré štruktúry sa mi nepáčia (páči sa mi bunker a guard tower) … pridaj ostnatý plot a aj uprav Wall“; „výška 0 = plot na zemi, vyvýšený = zdvihne sa aj terén a neprejdú ani tanky“.
+- **Riadok STRUCTURES:** TOWER, BUNKER, BARBED WIRE. Definície ostatných piatich v `structures.ini` ostávajú, lebo odparkované kusy sa obnovujú podľa mena.
+- **WALL v páse TERRAIN:** klik = WALL+WIRE, ďalší klik = holý WALL, ďalší = vypnúť. Koliesko mení výšku, s drôtom od 0.
+  - BARBED WIRE v riadku STRUCTURES je ten istý nástroj s výškou 0.
+  - Radlica (V): R ide LEVEL → RAMP → DIG → WALL + WIRE → WALL → ROAD. S drôtom ide Q/E až na 0.
+- **Objekty (`worldserver/structures.ini`), oba odvodené z `ChainLinkFence01`:**
+  - `EARTH_Wire` (výška 0): plot pre pathfinder. Pechota ho obchádza, Humvee, tank aj dozér ho zvalcujú (`ToppleUpdate`).
+  - `EARTH_WireWall` (výška od 0,5 m): `STRUCTURE` bez `FenceWidth`, prekážka pre všetkých, nedá sa zvalcovať.
+  - Oba majú 200 hp a nie sú na radare.
+  - **Pasca:** `classifyFence` kladie plot od `FenceXOffset` pred stredom, nie okolo stredu. Preto `FenceXOffset = 15.5`, inak by bola polovica kusu priechodná.
+- **Model (`worldserver/wireart.py`):** hra má nepoužitý `PMBarbwire2`, ale leží pozdĺž osi Y. Skript ho prečíta z hry majiteľa, otočí o 90° a zapíše `game/Art/W3D/ZHEWire.w3d`. Volá ho `server.py` pri otvorení sveta. V repozitári ani v balíku nie je nič od EA.
+- **Stavba (`GXTerrainWork::wireWork`):** kusy po 28 jednotiek (7 m), $25 za kus pri položení.
+  - Na múre sa kus položí, keď je zem pod ním v polovici výšky, a zvyšok sa vezie s ňou (`settleWire` ho aj nakloní podľa svahu).
+  - Bez peňazí stavba čaká (WIRE - WAITING FOR $25).
+  - Posádka stojí vedľa čiary, aby drôt nezvalcovala. Jednotka na mieste kusu má 12 s na odchod.
+  - Múr cez starší drôt na zemi: starý kus sa zdvihne zadarmo.
+- **Streamovanie:** drôt sa parkuje ako jednotky a po návrate znova blokuje cestu. Nepočíta sa ako jednotka na mape, ako obranca mesta ani ako držanie mesta.
+- **Obmedzenia:**
+  - Vlastné vozidlá zvalcujú aj vlastný drôt na zemi a vlastná pechota ho musí obísť. Brána zatiaľ nie je.
+  - Vyvýšený drôt je pre hru stavba, nepriateľ naň môže strieľať.
+  - Model zapisuje server do `game/`. Klient na iPade ho potrebuje skopírovať tak ako mapy.
+- **Stav:** build a staging prešli (12. 12. 2:00). Výstup chunkov sa nemení, `GEN_VERSION` ostáva 64. **V hre netestované.** Testovacia pomôcka: `ZHE_EARTHTEST=wall` alebo `wire`.
+
+## 74. Dózer: zamŕzanie na strmom teréne a rýchlejšie úpravy (12. 12.)
+Majiteľ: „fixni dózer, aby rýchlejšie staval plošinu, rampu v automatickom režime, má problém, keď je terén strmý, a akoby zamrzne“.
+- **Príčiny (z kódu):**
+  - Dózer rezal všetko v dosahu rovno na cieľ. Na svahu tak ostal v jame so stenami nad 9,8 jednotky na políčko, čo je pre pathfinder útes, aj s políčkami vedľa neho.
+  - Stále dostával príkaz ísť na políčko s najväčším zvyškom, aj keď sa tam nedalo dôjsť, a to v každom kroku znova.
+  - Zem pod ním klesala rýchlejšie, než padá. Hra ho brala ako vo vzduchu, kde nejazdí.
+  - Zóny pathfindera sa po zmene terénu prepočítajú až do 10 s.
+- **Oprava (`GXTerrainWork.cpp`):**
+  - `benchRoom`: medzi susednými políčkami nikdy nevznikne schod nad 9 jednotiek, okrem tvaru samotnej úlohy. Dózer má vždy cestu von.
+  - `pickSpot`: ide tam, kde je najviac zeme na čas cesty, a len kam sa podľa pathfindera dostane (`clientSafeQuickDoesPathExist`). Nový príkaz najviac raz za sekundu.
+  - **Poistka:** ak 2 s nemá čo robiť v dosahu a nehýbe sa, pracuje na najbližších políčkach odtiaľ, kde stojí, do 100 m od úlohy. Úloha sa tak vždy dokončí. Ďalej než 100 m: IT CANNOT GET THERE.
+  - `standing` a `settle`: kto stojí na zemi, sa zistí pred zápisom terénu a potom sa naň položí.
+  - Múr a priekopa sa robia zvonka. To isté čakanie má aj kladenie povrchu cesty.
+  - `AIPathfind.cpp` `gxUpdateTerrainRegion`: zóny sa opravia aj od políčok pred zmenenou oblasťou.
+- **Rýchlosť:** výkon dózera 180 → 900, robotníka 72 → 360, dosah 4,5 → 8 políčok (20 m). Posledné drobné zvyšky (do 1,5 %) sa dorovnajú naraz, plošina je presne rovná.
+- **Simulácia mimo hry (nový postup, 1 dózer):** plošina 60 × 40 m na svahu 50 % za 38 s, na svahu 80 % za 56 s; 100 × 75 m na svahu 50 % za 69 s; strmá rampa 125 m za 33 s. Na prudšom svahu (130 %, skúšané ešte s dosahom 6,5) pracoval takmer stále z miesta, ale dokončil.
+- **Výkon:** zápis terénu je po dózeroch, nie jeden spoločný obdĺžnik. Zápis nad 3 ms sa loguje (`earthworks: write …`).
+- **Stav:** v tom istom builde ako 73. **V hre netestované.**
+
+## 75. SKIRMISH proti AI na skutočnom mieste, prototyp A (12. 12.)
+Návrh, postup, namerané hodnoty a čo overiť v hre: `HANDOFF\SKIRMISH.md`. Nové súbory: `worldserver/skirmish.py`, `GXSkirmish.h/.cpp`, `Play OpenWorld - test skirmish.cmd`. Zmenené: `server.py` (protokol 13), `worldmap.py`, `GXWorldStream.h/.cpp`, `GXWorldExploreMenu.cpp`, `MainMenu.cpp`, `QuitMenu.cpp` (Restart je v streamovanom svete vypnutý). V hre ešte nevyskúšané.
+
+## 76. EARTH SKIRMISH: vlastné menu (12. 12.)
+Etapa B, podrobnosti v `HANDOFF\SKIRMISH.md`. Nové súbory `GXEarthSkirmish.h/.cpp`.
+
+## 77. RoadCraft v 3. osobe: plynulé cesty, ASCEND / FLAT / DESCEND, asfalt, LEVEL od kliknutia (12. 12.)
+- **Príčina schodov:** čepeľ merala rampu aj cestu v každom kroku od výšky, v ktorej práve stál dózer, a ten stál na tom, čo sám vyrezal. Kusy cesty sa navyše vyhladzovali každý zvlášť.
+- **Oprava (`GXTerrainWork.cpp`):** čepeľ kladie jednu výškovú čiaru od miesta, kde sa stlačí tlačidlo (`bladeBegin`, `bladeAdvance`, `trackZ`). Sklon sa mení postupne (`kGradeTurn`), zem sa reže presne na čiaru a `gradeRoad` berie tú istú čiaru, takže kusy na seba nadväzujú. Pri cúvaní sa nereže.
+- **Ovládanie ROAD a RAMP:** Q stúpa, E klesá (ROAD po 2 % do ±20 %, RAMP po 5 % do ±40 %), držanie opakuje, F prepína FLAT a ALONG THE LAND (predvolené, ROAD najviac 12 %, RAMP 20 %). Biele čiary pred čepeľou ukazujú nastavený sklon.
+- **G** (ROAD): štrk / asfalt. Nová asfaltová cesta 45 $ za 10 m. Jazda s asfaltom po vlastnej štrkovej ceste ju vyasfaltuje za 30 $.
+- **LEVEL:** značka je výška zeme pod dózerom pri stlačení tlačidla. Q / E posun od nej platí pre jeden záber, potom sa vynuluje. Rovnako v lište TERRAIN po každej úlohe.
+- **Strategický pohľad (trasa ROAD):** výškový profil trasy sa trikrát vyhladí (25 m), bez zlomov.
+- **Simulácia mimo hry** (kopec 28 %): zmena sklonu na 1,35 m najviac 37 % pred opravou, pod 1 % po nej.
+
+## 78. LOCK AREA: zamknutá oblasť v World Exploration (12. 12.)
+- Tlačidlo vpravo hore (aj na dotyk) alebo Ctrl+L. Okno sveta sa neposúva, mesto, cesty a stromy ostávajú položené okolo miesta zamknutia (`focusChunk` vracia stred zámku) a kamera ostáva v oblasti 1,4 × 1,4 km (`kLockReach`).
+- Pri zamknutí sa mesto raz donačíta do 7 chunkov (`kLockRing`), po pár objektoch za snímku. Blízko okraja okna sa svet najprv raz posunie.
+- Jednotka hraná cez V môže z oblasti odísť, zámok sa vtedy sám uvoľní.
+- Nie je v dobývaní, na FrontLine s pevným bojiskom ani v skirmishi (tam okno stojí stále).
+
+## 79. Kopce s hlinou a zeleňou, piesok v púšťach (`GEN_VERSION` 65, 12. 12.)
+- **Kopce (`chunkgen._hillside`):** doteraz bola od sklonu 37° všade skala a nad 1200 m všetko, čo WorldCover vidí ako holé. Teraz rozhoduje zeleň zo satelitnej snímky (`SnowTiles.greenness`, nad 1400 m) alebo z WorldCover, sklon a tvar: hrebene sú skalnaté, žľaby hlinité a zelené. Nad 62° ostáva len skala. Rysy: skala 96 % → 58 %, tráva 1 % → 15 %, hlina 1 % → 26 %.
+- **Púšte (`chunkgen._desert`):** doteraz bola bez nakreslenej duny v mape všade tráva. Teraz je piesok tam, kde WorldCover vidí holú zem alebo zástavbu a aspoň ~45 % otvorenej krajiny naokolo (6 km, v mestách 24 km) je holé. Polia, parky a lesy ostávajú zelené, namiesto listnáčov sú palmy z hry.
+- Púšť sa skúma len do 36° šírky a v strednej Ázii, Veľkej panve a Patagónii (`DESERT_BOXES`). Kras na Jadrane ostáva skalnatý.
+- Vzdialená krajina: holá zem je pod 36° piesková (`makeHorizonLook`).
+- **Overené mimo hry:** Rysy a Poltár z dát na disku, púšť na umelom krajinnom pokryve. Hranice chunkov sedia. Skutočná púšť (Dubaj, Káhira) ešte nie.
+
+**Stav 76 – 79:** build a nasadenie prešli (12. 12.), **v hre netestované, necommitnuté.**
+
+## 80. Po prvom zápase EARTH SKIRMISH: AI, krátery, odzoomovanie, farba zeme (12. 12.)
+- **AI nestavali a hra sa správala ako multiplayer.** Mapa zápasu mala len strany America / China / GLA. AI s generálom (napr. Toxin) tak nedostala skript a hra z nej spravila človeka bez mozgu (`Player::initFromDict`, `forceHuman`). Preto odmietal aj DEBUG. `worldmap.add_generals` zapíše do mapy zápasu všetkých 12 armád. Mapa zápasu sa píše pri každom zápase nanovo, `GEN_VERSION` ostáva 65.
+  - Rovnakú medzeru má šablóna generátora máp (`generator/template.map`), tam ešte neopravené.
+- **Krátery:** stopa výbuchu sa delila podľa inej uhlopriečky bunky než zem (`BaseHeightMap::updateScorches`), takže cez ňu zem presvitala po kúskoch. Hlina je už len pod veľkými krátermi (polomer od 14) a ako súvislá škvrna, nie náhodné políčka (`digCrater`).
+- **Čierny štvorec pod mapou pri odzoomovaní:** Vanguard kreslí pod svetom neviditeľnú podlahu vo výške -100 (`gxDrawUnderworldFloor`, len hĺbka). Sliač stojí 4000 jednotiek nad ňou, takže zboku trčala popri mape a vzdialená krajina sa cez ňu nenakreslila. Vo World Exploration už nie je. Kosti, ktoré skrývala, sa nekreslia vôbec (`MeshClass::GxFloorZ`, 100 m pod najnižšou zemou okna).
+- **Okraj mapy:** hmla vojny sa na posledných 400 m vytráca do stratena (`W3DShroud::gxEdgeLift`), lebo krajina za mapou žiadnu nemá. Mení sa len kreslená textúra, viditeľnosť jednotiek nie.
+- **Plynulé približovanie:** kolieskom sa kamera hýbe kriticky tlmenou pružinou na logaritme výšky (`W3DView::zoomCameraToDesiredHeight`). Predtým sa pri každom cvaknutí rozbehla naplno a do ďalšieho skoro zastala.
+- **Satelitná farba na celej zemi:** rovnaká farebná mapa ako pri poliach teraz farbí aj trávu (70 %), piesok (60 %), hlinu a skaly (40 %). Dlažba, asfalt a sneh nie. Žiadny ďalší prechod ani textúra. Prepínač v DEV sa volá SATELLITE GROUND.
+- **Regulátor kvality** (`GXLookGovernor`) pri nízkom FPS vypínal vrstvu s touto farbou a o chvíľu ju zapínal. Kým je satelitná farba zapnutá, zem necháva na plnej kvalite (okrem iPadu a iPhonu).
+- **Namerané v tom zápase (4K, AA 8x, 144 Hz):** pri pohľade z výšky sú snímky 13,9 alebo 20,8 ms, čiže 2 alebo 3 obnovenia monitora. To striedanie je trhanie, ktoré kód kamery neopraví. Skúsiť AA 4x.
+
+**Stav 80:** nasadené a hrané (12. 12.). Majiteľ potvrdil, že AI stavajú. Krátery a farbu zeme ešte nepotvrdil. Necommitnuté.
+
+## 81. Plynulý zoom cez mraky, 12 hráčov, arény do 5 km, rýchle náboje (12. 12., build 33 – 44)
+- **Prečo zoom trhal (zmerané):** kamera a „orbita“ nad stropom kamery mali každá svoj krok a svoje tempo, a prechod do vzdialeného pohľadu bežal podľa času, nie podľa výšky. Von: 1,1 s státia na 1950 – 1982 m a skok 3,8×. Dnu: skok 1,5× a 1,7 s státia.
+- **Teraz:** jeden zoom od zeme po vesmír (`GXHorizon::zoomWheel`, `zoomStep`): kritická pružina na logaritme celej výšky, krok kolieska plynule rastie 1,1 → 1,4. Prechod je priamou funkciou výšky. Scéna, vzdialená krajina, častice a mraky sa kreslia tou istou zdvihnutou kamerou (`raisedCamera`). Mraky v prechode sú tri vrstvy, ktoré idú proti oku. Namerané po oprave: **0 skokov, 0 ms státia** vo vnútri pohybu, oboma smermi.
+- Zoom sa už nezastaví ani počas posúvania mapy (`m_gxWheelZoom`).
+- **Tieň mrakov na okraji mapy:** na mape bol bez oparu, v krajine za ňou v opare, preto mapa končila tmavou rovnou hranou. Tieň na mape teraz dostáva ten istý opar (`drawGroundShadows`).
+- **Rada „AA 4x“ zo sekcie 80 neplatí:** AA 8x, 4x aj 0 majú v 4K rovnaké časy snímok (13 – 20 ms počas letu kamery).
+- **EARTH SKIRMISH pre 2 až 12 hráčov, arény 3,4 / 4,0 / 5,0 km** (21, 25, 31 chunkov). Mapa vo výbere miesta sa dá posúvať ťahaním. Podrobnosti a čísla: `HANDOFF/SKIRMISH.md`.
+- **Starý svetový server ostával bežať po úprave** a hra ho potichu používala ďalej. Nový server si teraz pri štarte starý vystrieda, ak naň nie je pripojená hra (správa 30 RELIEVE, `server.py`). Na Windows už dva servery nemôžu mať jeden port naraz.
+- **Náboje hranej jednotky:** stopa guľometu letela 600 jednotiek za sekundu (150 m/s, pohľad zhora a dostrel 50 m). V 1. a 3. osobe teraz letí najmenej 1000 m/s a do 600 m je v cieli za 0,1 s (`g_gxBulletShots`, `gxShotPace` vo `FXList.cpp`). Stopa je žltá, hrubšia a do 25 m dlhá, lebo pôvodná sivá čiara sa pri tej rýchlosti stratila (hrdinské jednotky majú svoju farbu). Platí pre všetky zbrane bez vlastnej strely (Comanche, Humvee, Gattling, pechota), aj pre okamih zásahu. Rakety a granáty sa nemenia, pohľad zhora tiež nie.
+- **Testovač `tools/gametest.py`:** spustí hru bez myši, otvorí miesto alebo celé menu EARTH SKIRMISH (`--earth --window 25 --players 12`), točí kolieskom (`--zoom`), fotí okno a vypíše plynulosť. Pracuje s kópiou nastavení. Keď v teste niekto hrá, hru nechá bežať. `--burst "20 60"` odfotí od 20. sekundy 60 snímok tesne za sebou (na pohyb a strely).
+- **Vzorkovač `tools/sampleprof.py`** (Windows): ukáže, v ktorých funkciách trávi bežiaca hra čas hlavného vlákna.
+- **Satelitná farba chýbala na 5 km aréne** (majiteľ: „prečo je len textúra“): okno 31 sa nezmestilo do mapy farieb 1024 a vrstva sa celá vypla. Okno 31 má teraz mapu 2048 (o 16 MB pamäte GPU viac, `kSatMapBig`). Keby sa okno nezmestilo, nastavenie hráča ostáva zapnuté.
+- **Voda sa pri každom kuse hladiny pýtala ovládača na typ grafickej karty** (`W3DShaderManager::getChipset`). Teraz raz pre zariadenie: pohľad na celých 5 km 47 → 52 FPS.
+
+**Stav 81:** build 44 nasadený a prešiel testami v hre (12. 12.). Necommitnuté.
+
+## Plán do budúcnosti (majiteľov nápad, 6. 12.): stavanie základne z výšky
+- Zo strategickej výšky (10 až 20 km) klikom založiť predsunutú základňu. Dorazí Chinookom alebo zhozom a dozer ju postaví (stojí čas aj peniaze).
+- Mimo okna sveta je základňa len značka s jednoduchou simuláciou (produkcia, územie, sila). Pri priblížení sa zhmotní do skutočných objektov, podobne ako dnes parkované jednotky.
+- Server vyberie vhodné miesto: nie mesto, voda ani strmý svah, ideálne pri cestách a letiskách. Prepojiť s územím obcí z dobývania.
+- Začať až keď bude hra zblízka vyladená.
