@@ -428,3 +428,15 @@ by bolo uložiť diel bez ihrísk (navždy) – to je rozhodnutie pre majiteľa,
 - All houses as bodies near too, their stencil shadows (cost in a big city, flicker where the camera passes a shadow's edge), the new walls,
   the NAMES switch. With the shadow map on (GX, off by default) the houses cast no shadow.
 - Units behind these houses have no coloured outline: the houses are not among the scene's occluders.
+
+### 13/12/2026, after the release: what the owner wants next
+1. **Torn shadows on the houses: fixed in the code, not seen in the game yet.** `Drawable::draw` switched the shadow of the unseen game
+   models on again every frame (stealth look); their detailed volumes fell on the bodies. Solid houses have no shadow of the model now.
+2. **Falling through a road** and the bridges: `BRIDGES.md`, part 10.
+3. **Coasts.** Strips and squares of the sea bed show over the water, along lines and in rows (the tiles' or chunks' edges?), and the near
+   water ends in a straight line against the far one. The sea should be one flat sheet; nobody explores the ocean, so its bed may simply
+   lie well under the water everywhere away from the shore. Look at the water areas at tile edges and the bed's height in `chunkgen.py`.
+4. **A switch in the DEV menu: which buildings.** (a) real bodies, as now; (b) the game's own models where one fits the footprint (one
+   model, one house, never a row of them), real bodies elsewhere. The chunk's maker picks (`chunkgen._chunk_buildings`: one model, nl = nw = 1,
+   its sides within some 15 % of the rectangle's), so it is an option of the session with a cache name of its own (`world.cache_parts`),
+   and changing it loads the place anew. Skirmish stays as it is. To settle with the owner: how close a footprint must be.
