@@ -27,9 +27,10 @@ def main():
         specs.extend((s, self.H.copy(), self) for s in self.bridge_specs)
 
     owner._bridges = kept
-    s = World(ROOT, lambda *a: None).open(lat, lon, dict(buildings=True, trees=True, solid=True))
+    s = World(ROOT, lambda *a: None).open(lat, lon, dict(buildings=True, trees=True, solid=True,
+                                                        bridge_models=True, overpasses=True, road_profiles=True))
     upm = s.grid.upm
-    size = 640.0                                            # a chunk: 64 cells of 10 units
+    size = s.grid.chunk_units
     x, y = s.grid.to_units(lat, lon)
     made = s.gen.generate(int(x // size) - side // 2, int(y // size) - side // 2, side, side)
     for b, ground, region in sorted(specs, key=lambda q: -len(q[0]['pts'])):
@@ -38,7 +39,8 @@ def main():
         over = z - under                                    # (the region's heights are metres, its x and y world units)
         la, lo = s.grid.from_units(*p[len(p) // 2])
         print(f"{la:.5f} {lo:.5f}  {np.hypot(*np.diff(p, axis=0).T).sum() / upm:6.0f} m long {b['width'] / upm:5.1f} m wide  "
-              f"over the ground {over[0]:.1f} / {over.max():.1f} / {over[-1]:.1f} m  {b['rtype']} {b['tmpl'] or ''}")
+              f"over the ground {over[0]:.1f} / {over.max():.1f} / {over[-1]:.1f} m  {b['rtype']} {b['tmpl'] or ''} "
+              f"BRG1 {b['bid']} style {b['style']} piers {np.count_nonzero((b['support'] & 3) == 1)}")
     pieces = sum(int(r['flags']) & chunkgen.ROAD_FLAG_BRIDGE for c in made.values() for r in chunkgen.parse(c)['roads'])
     print(f'{len(specs)} bridges, {pieces} pieces in {len(made)} chunks (GEN_VERSION {chunkgen.GEN_VERSION})', flush=True)
     os._exit(0)                                             # (the server's background threads)

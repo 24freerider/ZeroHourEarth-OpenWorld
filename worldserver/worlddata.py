@@ -63,11 +63,20 @@ DRIVABLE = {'motorway', 'trunk', 'primary', 'secondary', 'tertiary', 'unclassifi
             'track_gravel', 'track'}
 
 
-class Road:
-    __slots__ = ('kind', 'rtype', 'width', 'pts', 'bbox', 'bridge', 'rank')
+def active_tag(value):
+    return bool(value) and str(value).strip().lower() not in ('no', 'false', '0', 'none')
 
-    def __init__(self, kind, pts, bridge, upm):
+
+class Road:
+    __slots__ = ('kind', 'rtype', 'width', 'pts', 'bbox', 'bridge', 'rank', 'link', 'layer')
+
+    def __init__(self, kind, pts, bridge, upm, link=False, layer=None):
         self.kind, self.pts, self.bridge = kind, pts, bridge
+        self.link = link
+        try:
+            self.layer = int(layer) if layer is not None else None
+        except (ValueError, TypeError, OverflowError):
+            self.layer = None
         self.rtype = ROAD_TYPE[kind]
         self.width = ROAD_WIDTH_M[kind] * upm
         self.rank = ROAD_RANK[kind]
@@ -311,7 +320,8 @@ class WorldData:
         for gtype, parts, p in feats:
             if gtype != 2:
                 continue
-            tunnel = bool(p.get('tunnel'))                  # (04/12/2026) not drawn: only its portals (td.tunnels)
+            tube = p.get('tunnel')
+            tunnel = active_tag(tube) and str(tube).lower() not in ('building_passage', 'culvert', 'avalanche_protector')
             kind = str(p.get('kind', ''))
             if kind in SKIP_STREETS:
                 continue
@@ -324,7 +334,7 @@ class WorldData:
                 if kind == 'service' and service in SKIP_SERVICE:
                     continue
                 tags = {'surface': str(p.get('surface') or ''), 'tracktype': str(p.get('tracktype') or '')}
-                rk = road_kind(kind + ('_link' if p.get('link') else ''), tags)
+                rk = road_kind(kind + ('_link' if p.get('link') and not kind.endswith('_link') else ''), tags)
                 if kind == 'service' and service == 'parking_aisle':
                     rk = 'parking_aisle'
                 if kind == 'steps':
@@ -333,16 +343,18 @@ class WorldData:
                     continue                            # a grass track: two faint ruts in a meadow, not a road to draw
                 if rk is None or rk not in ROAD_TYPE:
                     continue
-            bridge = bool(p.get('bridge'))
+            bridge = active_tag(p.get('bridge'))
             if bridge and rk == 'parking_aisle':
                 continue                                # the deck of a parking garage, not a bridge to build
             if tunnel and rk in ('parking_aisle', 'footway', 'path', 'path_paved', 'pedestrian', 'cycleway'):
                 continue                                # an underpass for walkers, a garage ramp: nothing to show
             dest = td.tunnels if tunnel else td.roads
+            link = kind.endswith('_link') or active_tag(p.get('link'))
             for line in parts:
                 for run in geo.clip_polyline(line, extent, extent):
                     if len(run) >= 2:
-                        emit(run, lambda a, rk=rk, bridge=bridge, dest=dest: dest.append(Road(rk, a, bridge, upm))
+                        emit(run, lambda a, rk=rk, bridge=bridge, dest=dest, link=link, layer=p.get('layer'):
+                             dest.append(Road(rk, a, bridge, upm, link, layer))
                              if len(a) >= 2 else None)
 
         # ---------- buildings (owned by the tile that holds the centre of the footprint)

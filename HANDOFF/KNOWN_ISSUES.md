@@ -423,3 +423,8 @@ by bolo uložiť diel bez ihrísk (navždy) – to je rozhodnutie pre majiteľa,
 - Jednodielne budovy nemajú tieň a v skirmishi sa ešte nepoužívajú (arény majú vlastné súbory).
 - Mená ukazujú len miesta do 18 km; na vzdialené slávne miesta slúži TRAVEL.
 - Mosty: urobí ich ChatGPT podľa odovzdávacieho dokumentu, ktorý sa napíše po teste majiteľa.
+
+### 13/12/2026, build 68: not tried in the game yet
+- All houses as bodies near too, their stencil shadows (cost in a big city, flicker where the camera passes a shadow's edge), the new walls,
+  the NAMES switch. With the shadow map on (GX, off by default) the houses cast no shadow.
+- Units behind these houses have no coloured outline: the houses are not among the scene's occluders.

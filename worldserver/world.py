@@ -217,11 +217,19 @@ class Session:
                 self.buildings = realbuildings.around(world, self.grid, ask=not world.extras.offline)
             except Exception as ex:
                 self.log(f'real buildings: none here ({ex!r})')
-        self.gen = chunkgen.ChunkGenerator(self.grid, world.dem, self.data, world.models, self.elev0, opts, world.log, real=self.buildings)
+        self.plan = None                            # (13/12/2026) what every building is: its walls (realbuildings.Plan)
+        if opts.get('buildings', True) and opts.get('solid'):
+            try:
+                self.plan = realbuildings.plan(world, self.grid, ask=not world.extras.offline)
+            except Exception as ex:
+                self.log(f'what the buildings are: not known ({ex!r})')
+        self.gen = chunkgen.ChunkGenerator(self.grid, world.dem, self.data, world.models, self.elev0, opts, world.log, real=self.buildings,
+                                           plan=self.plan)
         self.spawn_z = self.gen.z_of(self.spawn_elev)
         layers = ''.join(k[0] for k in ('buildings', 'trees') if not opts.get(k, True))   # '' = all on (old caches)
         self.cache_parts = ('chunks', self.grid.key, f'v{chunkgen.GEN_VERSION}_e{int(self.elev0)}_t{int(opts["tree_spacing"])}'
-                            + (f'_no{layers}' if layers else '') + ('_s' if opts.get('solid') else '')
+                            + (f'_no{layers}' if layers else '') + ('_s' if opts.get('solid') else '') + ('_k' if self.plan is not None else '')
+                            + ('_roads' if opts.get('road_profiles') else '_ovp' if opts.get('overpasses') else '_brg' if opts.get('bridge_models') else '')
                             + (f'_b{zlib.crc32("".join(b["code"] for b in self.buildings).encode()):08x}' if self.buildings else ''))
         self.far = farterrain.FarTerrain(self)      # the horizon (M_FARTERRAIN)
         # the chunk cache under its limit (config chunk_cache_gb), this place kept; on a thread: it walks the disk

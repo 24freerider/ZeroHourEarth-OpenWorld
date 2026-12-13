@@ -173,3 +173,41 @@ V hre, **po súhlase majiteľa**: premenná `ZHE_LOOKBRIDGE=1` začne nad najbli
 - 13. 12. 2026: dokument, balík a `bridgecheck.py` pripravené, kód je na GitHube. Mosty nezačaté.
 - 13. 12. 2026, prvý test majiteľa: veľké budovy v jednom kuse a názvy stavieb v hre fungujú. Claude ešte opravuje malé domy,
   fasády (paneláky so sklom, Aupark ako panelák) a skrývanie názvov.
+- 13. 12. 2026, fáza 1 rozpracovaná lokálne. Protokol 20 a GEN_VERSION 71. Open World dostáva za HSE1 sekciu BRG1.
+  Stredný diel drží celý most, ostatné úseky naň odkazujú cez ID. GXBridges skladá vlastnú geometriu v pôvodnom
+  W3DBridgeBuffer. Pri chýbajúcom modeli zostáva pôvodné zobrazenie. Most SNP využíva os z landmarks.py, zachováva
+  existujúce UFO a laná, hlavné pole je bez pilierov. Skirmish a limit 12 prejazdných úsekov ostali zachované.
+  Offline testy v tools/dev/test_bridges.py a samostatný preklad GXBridges.cpp s tools/dev/bridge_mesh_test.cpp prešli.
+  Skúšobný profil SNP je syntetický. Zostáva preklad celého enginu, reálna mapa, prejazd tanku do 0,3 m a meranie
+  do +0,3 ms na snímku. Hra ani sťahovanie neboli spustené. Návrh tunelov je v TUNNELS.md.
+- 13. 12. 2026, nadjazdy. Protokol 21, GEN_VERSION 73. Nové štýly BRG1 sú 4 pre diaľnice, 5 pre rampy
+  a 6 pre ostatné nadjazdy. Protokol 20 dostane pôvodné štýly. Skirmish ostáva bez BRG1.
+  `worldserver/overpasses.py` rozdeľuje vozovky a pri krížení používa údaj `layer`. Ak chýba, podľa voľby
+  majiteľa odhaduje poradie z výšok a sklonu prístupových ciest. Pri zhode rozhodne typ, šírka a poloha.
+  Pri výjazde sú otvory vo zvodidlách uložené v bitoch 2 a 3 poľa support. V engine sa výška viaže na ID
+  mostovky, takže sa pri rovnakých XY nepreberie výška inej úrovne.
+  Prešlo 15 offline testov v `tools/dev/test_bridges.py` aj samostatný test C++ v `tools/dev/bridge_mesh_test.cpp`.
+  `bridgecheck.py` po súhlase so sťahovaním vypíše aj ID, štýl a počet pilierov. Na skutočnej mape treba
+  skontrolovať poradie úrovní, napojenie rámp, prejazdy nad aj pod mostom a čas snímky. Limit 12 prejazdných
+  úsekov môže na veľkej križovatke nechať časť vetiev iba vykreslenú. Celý engine ani hra neboli spustené.
+- 13. 12. 2026, ďalší test majiteľa. Protokol 22, GEN_VERSION 75. Engine preložený a nasadený cez stage-game -SkipPatch,
+  hra nespustená. Prešlo 22 offline testov a samostatný bridge_mesh_test.cpp vrátane UV vozovky. Zmeny lokálne bez commitu.
+  Nové road_profiles oddeľujú smery, používajú šírku a textúru TwoLane/TwoLaneDarkDotted, spájajú úseky pri pylóne SNP,
+  filtrujú budovy pri oboch nohách UFO. Halám sa odhaduje účel podľa pôdorysu. portals.py overuje terén a nadväznosť,
+  GXRoadPortal je vizuálny betónový vstup, prejazd vnútrom tunela ešte nie je implementovaný.
+  Pokračovať po teste majiteľa. Zostáva výškový schod na krátkom nadjazde. V TestRoadProfiles.profile vytvoriť primary
+  (301,277) až (356,277), rovné nájazdy z x=0 a po x=1200, pod ním residential na x=328.5. Ochrana spodnej cesty
+  v _embankment bráni zdvihnutiu nájazdov, rozdiel cca 4.9 m. Skúsiť predĺžiť most po osi nájazdov až za ochranný pás.
+  Reálnu mapu, polohu stĺpov a výkon ešte overiť. Bez súhlasu nič nesťahovať ani nespúšťať hru.
+
+## 10. Spätná väzba majiteľa na pokračovanie – 13. 12. 2026
+
+1. **Priorita – prepadnutie cez cestu.** Majiteľ hlási „prepadol som sa cez cestu“. Presné miesto a príčina zatiaľ
+   nie sú známe. Pri ďalšom teste zistiť polohu a smer jazdy. Porovnať výšku viditeľnej vozovky s prejazdnou vrstvou,
+   najmä na styku nájazdu s mostom, na hranici dielov a po posune mapy. Overiť, či úsek neostal iba vykreslený
+   po vyčerpaní 12 prejazdných úsekov. Súvis s výškovým schodom z bodu 9 zatiaľ nie je potvrdený.
+2. **Hotové modely skutočných mostov.** Majiteľ chce pri ďalšej práci vyhľadať existujúci 3D model konkrétneho
+   mosta, začať Mostom SNP. Ak je dostupný vhodný model, overiť licenciu na úpravy a šírenie v móde. Pred stiahnutím
+   uviesť majiteľovi názov, zdroj, veľkosť a licenciu a vyžiadať súhlas podľa bodu 1. Potom model stiahnuť,
+   optimalizovať pre podporované platformy a zaradiť do hry. Zosúladiť mierku, orientáciu, výšku vozovky a prejazdnú
+   vrstvu. Pri SNP zabrániť dvojitému vykresleniu pylóna, lán a UFO. Overiť prejazd v oboch smeroch aj po posune mapy.

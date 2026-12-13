@@ -122,3 +122,13 @@ Data sources (`sources.py`), all cached under `cache\`:
 - `GXWorldStream::flightFrame` (each drawn frame): over the clouds (`m_aloft`) the window stands still and the camera goes
   up to 20 km out of it; once it rests there (`m_jumpWanted`) the window moves in one jump. `flyTo` is a click on a name.
   `GXHorizon::setGate` holds the zoom over the clouds until the 9 x 9 chunks under it are in (`drawLoading`), 25 s at most.
+
+### Every house its own body, its use, its shadow (13/12/2026, GEN_VERSION 70, protocol still 19)
+- Every house is SOLID now (`houses.NOT_SOLID` keeps the game's models: churches, petrol stations, hangars, air bases). Skirmish is as before.
+- `realbuildings.plan` -> `Plan.at(lat, lon)`: use, storeys, colour, material of a building from the Overture tiles already in the cache, as a
+  picture of 4 m cells (`cache/landmarks/<grid>_plan1.json.gz`). `houses.wall_of` picks the wall from it; flats are never glass. Chunks made
+  with it have `_k` in their cache name.
+- `_Region._doubled`: the map has a big building twice, outline and parts; only one of them is kept.
+- `GXFarHouses`: ten walls (picture 512 x 8192, half of it on a card without such heights), `drawShadows` / `shadowsOverEye` from
+  `W3DVolumetricShadowManager::renderShadows`; the houses are drawn before the trees (`GXHorizon::drawArmedHouses`). `ZHE_HOUSESHADOWS=0` compares.
+- NAMES ON/OFF under SIGHTS: `OpenWorld.ini` (SightNames) in the game's user folder; names only from 4500 units up.

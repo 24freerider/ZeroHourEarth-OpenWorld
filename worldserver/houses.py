@@ -7,7 +7,7 @@ its true footprint pulled up to its height, with a flat or a pitched roof, a kin
 a colour, and the roof's colour from the satellite picture. The game lays sixteen chunks' houses into one buffer and draws them
 together (engine GXFarHouses.cpp).
 
-A chunk's payload (chunkgen.py) ends with them: u32 'HSE1', u32 count, and a house
+A chunk's HSE1 section precedes optional BRG1. It contains u32 'HSE1', u32 count, and a house
     u64 id      its game objects' ids are id << 8 | n (a house whose pieces all fell is drawn no more)
     f32 z       the ground it stands on, world z
     f32 high    its walls, world units (a pitched roof comes on top)
@@ -33,12 +33,13 @@ MAGIC = 0x31455348                      # 'HSE1'
 GRAIN = 8.0                             # steps a world unit
 HOUSE = struct.Struct('<QffBBBB3B3BH')
 MOST_CORNERS = 48
-WALLS = ['plaster', 'panel', 'brick', 'glass', 'office', 'metal']
-PLASTER, PANEL, BRICK, GLASS, OFFICE, METAL = range(6)
+WALLS = ['plaster', 'panel', 'brick', 'glass', 'office', 'metal', 'mall', 'parking', 'flats', 'townhouse']
+PLASTER, PANEL, BRICK, GLASS, OFFICE, METAL, MALL, PARKING, FLATS, TOWNHOUSE = range(10)
 FLAT, SADDLE, HIP = range(3)
 SOLID = 0x80
-SOLID_M2 = 700.0                        # a house this big is one body near too, as is every one that took more than one model
-NOT_SOLID = {'church', 'fuel', 'hangar', 'air_base', 'air_civil', 'shed'}     # (the game's own models are the better look)
+# (13/12/2026, the owner: "from afar the same as near") every house is its own body near too, but for these: the game's own models are
+# the better look
+NOT_SOLID = {'church', 'fuel', 'hangar', 'air_base', 'air_civil'}
 
 # what stands there when the map does not say how high it is (m), by chunkgen's class
 HEIGHTS = {'house': 5.6, 'oldtown': 12.5, 'apt': 15.0, 'tower': 60.0, 'shop': 5.5, 'civic': 11.0, 'hospital': 15.0, 'school': 10.0,
@@ -51,6 +52,10 @@ PAINT = {
     GLASS: ['#7d95a6', '#8aa0ac', '#6f8796', '#9aa9ae'],
     OFFICE: ['#c9c7c0', '#bdbbb2', '#d3cec2', '#b4b6b4'],
     METAL: ['#b9bdbe', '#a9b3b8', '#c4c0b4', '#9fa8a2', '#b7b0a2'],
+    MALL: ['#d8d6d0', '#c9ccce', '#dad2c2', '#bfc4c6', '#d2c8bc'],
+    PARKING: ['#b5b3ac', '#a8a8a4', '#bdb8ac'],
+    FLATS: ['#eceae4', '#e6dfd0', '#d9d6cf', '#dccfbc', '#cfd3d2'],
+    TOWNHOUSE: ['#e8d9b4', '#e2c79c', '#d9c9b0', '#e6dccb', '#cfd0be', '#dcb79a', '#d8cfc6'],
 }
 SAND = ['#d9c7a0', '#cfba92', '#e0d2b2', '#c9b389', '#d6c8ab']      # Arabia, North Africa, Central Asia
 PITCHED = {'house', 'oldtown', 'farm', 'farmhall', 'church', 'pub'}
@@ -58,11 +63,54 @@ TILES = np.array([150.0, 88.0, 66.0])
 GREY = np.array([128.0, 126.0, 122.0])
 
 
-def _wall(cls, style, high_m, area_m2, seed):
-    if cls in ('industrial', 'farmhall', 'shed', 'hangar', 'air_base', 'air_civil', 'fuel', 'sporthall', 'mall'):
+def hall_shape(area, length, width, height):
+    """Conservative fallback in metres, for a deep, low, mostly filled footprint."""
+    return (area >= 1800 and min(length, width) >= 30 and max(length, width) >= 50
+            and area >= .60 * length * width and 0 <= height <= 16)
+
+
+def wall_of(use, material, cls, style, high_m, area_m2, seed):
+    """The walls of a building whose use or material is known (realbuildings.Plan); None: guess."""
+    # The brick and office textures have rows of small residential windows.
+    if use in ('works', 'hall'):
         return METAL
-    if cls in ('tower', 'terminal') or high_m >= 45.0:
-        return GLASS if seed % 3 else OFFICE
+    if use == 'trade' and area_m2 > 900 and high_m < 45 and cls != 'oldtown':
+        return MALL
+    by = {'glass': GLASS, 'brick': BRICK, 'metal': METAL}.get(material)
+    if by is not None:
+        return by
+    if use == 'flats':                                      # (never glass: the towers of an estate are flats too)
+        if cls == 'oldtown' or high_m < 9.0:
+            return TOWNHOUSE if cls == 'oldtown' else PLASTER
+        if style == 'eu':
+            return PANEL if seed % 6 else FLATS
+        if style == 'america':
+            return BRICK if seed % 5 < 3 and high_m < 60.0 else FLATS
+        return FLATS if high_m > 14.0 or seed % 2 else PLASTER
+    if use == 'office':
+        return TOWNHOUSE if cls == 'oldtown' else GLASS if high_m >= 24.0 and seed % 2 else OFFICE
+    if use == 'trade':
+        if cls == 'oldtown':
+            return TOWNHOUSE
+        return MALL if area_m2 > 900.0 and high_m < 45.0 else GLASS if high_m >= 24.0 and seed % 3 else OFFICE if high_m >= 9.0 else PLASTER
+    if use == 'parking':
+        return PARKING
+    if use == 'public':
+        return TOWNHOUSE if cls == 'oldtown' else OFFICE if seed % 2 else PLASTER
+    if use in ('house', 'shed'):
+        return BRICK if style == 'america' and seed % 5 < 2 else PLASTER
+    return None
+
+
+def _wall(cls, style, high_m, area_m2, seed):
+    if cls == 'mall' or (cls == 'shop' and area_m2 > 900 and high_m < 24):
+        return MALL
+    if cls in ('industrial', 'farmhall', 'shed', 'hangar', 'air_base', 'air_civil', 'fuel', 'sporthall'):
+        return METAL
+    if cls == 'oldtown' and 9.0 <= high_m < 32.0:
+        return TOWNHOUSE
+    if cls == 'terminal' or cls != 'apt' and high_m >= 45.0:
+        return (GLASS if seed % 3 == 0 else OFFICE) if style == 'eu' and cls != 'terminal' else GLASS if seed % 3 else OFFICE
     if cls == 'apt':
         if style == 'eu' and high_m >= 9.0:
             return PANEL                                    # (Berlin and east of it)
@@ -147,12 +195,17 @@ def boxes(b, rect, upm):
     return out[:12] or [(cx, cy, L, W)]
 
 
-def body(b, rect, cls, oid, z, ox, oy, upm, style, seed, picture, solid=None):
+def body(b, rect, cls, oid, z, ox, oy, upm, style, seed, picture, solid=None, known_as=None):
     """One house's record, or None. b: worlddata.Building, rect: its smallest rectangle, picture: the satellite's colour there."""
     cx, cy, L, W, th = rect
     area_m2 = b.area / upm ** 2
+    use, floors, paint_as, material = known_as or ('', 0, '', '')
+    if not use and floors <= 3 and cls in ('apt', 'house', 'shop', 'industrial') and hall_shape(
+            area_m2, L / upm, W / upm, b.height_m):
+        use = 'trade' if cls == 'shop' else 'works'
+        cls = 'mall' if use == 'trade' else 'industrial'
     known = b.height_m > 0
-    high_m = float(b.height_m) if known else HEIGHTS.get(cls, 6.0) * (0.9 + (seed >> 2) % 5 * 0.05)
+    high_m = float(b.height_m) if known else floors * 3.1 + 0.6 if floors else HEIGHTS.get(cls, 6.0) * (0.9 + (seed >> 2) % 5 * 0.05)
     high_m = min(max(high_m, 2.4), 830.0)
     if W > L:
         L, W, th = W, L, th + math.pi / 2
@@ -181,37 +234,43 @@ def body(b, rect, cls, oid, z, ox, oy, upm, style, seed, picture, solid=None):
     xy = np.round((np.array(ring) - (ox, oy)) * GRAIN)
     if np.abs(xy).max() > 32767:
         return None                                         # (over 600 m past its chunk: none such)
-    wall = _wall(cls, style, high_m, area_m2, seed)
+    wall = wall_of(use, material, cls, style, high_m, area_m2, seed)
+    if wall is None:
+        wall = _wall(cls, style, high_m, area_m2, seed)
     paint = SAND if style == 'me' and wall in (PLASTER, OFFICE) else PAINT[wall]
-    colour = _hex(paint[(seed >> 4) % len(paint)])
-    storey = 2.8 if wall == PANEL else 4.2 if wall == METAL else 3.2
+    colour = _hex(paint_as if paint_as and wall != GLASS else paint[(seed >> 4) % len(paint)])
+    storey = {PANEL: 2.8, FLATS: 3.0, PARKING: 3.0, METAL: 7.5, MALL: 5.5, TOWNHOUSE: 3.7}.get(wall, 3.2)
     return HOUSE.pack(oid, z, high_m * upm, len(ring), wall, shape | (SOLID if solid else 0), min(255, max(1, int(round(high_m / storey)))), *colour,
                       *_roof_colour(picture, shape, style, seed), len(index)) + xy.astype('<i2').tobytes() + index + (
                           struct.pack(f'<B{2 * len(solid)}f', len(solid), *(d for q in solid for d in q[2:])) if solid else b'')
 
 
 def section(made, found, ox, oy):
-    """A chunk's houses as its payload's end. found: [(building, its rectangle, class, id, seed, its boxes or None)] (chunkgen._chunk_buildings)."""
+    """A chunk's HSE1 section. found: [(building, its rectangle, class, id, seed, its boxes or None)] (chunkgen._chunk_buildings)."""
     upm, style = made.grid.upm, region(made.grid.lat0, made.grid.lon0)
     pictures = None
     tiles = getattr(made.gen.data, 'snowtiles', None)
     if found and tiles is not None:
         lat, lon = made.grid.from_units(np.array([f[0].cx for f in found]), np.array([f[0].cy for f in found]))
         pictures = tiles.colours(lat, lon)
+    plan, whole = getattr(made.gen, 'plan', None), [None] * len(found)
+    if found and plan is not None:
+        lat, lon = made.grid.from_units(np.array([f[0].cx for f in found]), np.array([f[0].cy for f in found]))
+        whole = [plan.at(float(a), float(o)) for a, o in zip(lat, lon)]
     out = []
     for k, (b, rect, cls, oid, seed, solid) in enumerate(found):
         z = float(made._z_at(np.array([b.cx]), np.array([b.cy]))[0])
         one = body(b, rect, cls, oid, z, ox, oy, upm, style, seed,
-                   None if pictures is None or np.isnan(pictures[k, 0]) else pictures[k], solid)
+                   None if pictures is None or np.isnan(pictures[k, 0]) else pictures[k], solid, whole[k])
         if one is not None:
             out.append(one)
     return struct.pack('<II', MAGIC, len(out)) + b''.join(out)
 
 
-def parse(payload, p):
-    """The houses at `p` of a chunk's payload (tests, the preview): [dict]."""
+def parse_section(payload, p):
+    """Return houses and the first byte after HSE1, possibly followed by BRG1."""
     if len(payload) < p + 8 or struct.unpack_from('<I', payload, p)[0] != MAGIC:
-        return []
+        return [], p
     count, p, out = struct.unpack_from('<I', payload, p + 4)[0], p + 8, []
     for _ in range(count):
         v = HOUSE.unpack_from(payload, p)
@@ -225,6 +284,10 @@ def parse(payload, p):
         if v[5] & SOLID:
             out[-1]['boxes'] = np.frombuffer(payload, '<f4', 2 * payload[p], p + 1).reshape(-1, 2).tolist()
             p += 1 + 8 * payload[p]
-    if p != len(payload):
-        raise ValueError(f'the houses end at {p}, the payload at {len(payload)}')
-    return out
+    if p > len(payload):
+        raise ValueError('truncated HSE1')
+    return out, p
+
+
+def parse(payload, p):
+    return parse_section(payload, p)[0]

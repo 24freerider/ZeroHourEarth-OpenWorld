@@ -33,6 +33,9 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'
 import geo                                              # noqa: E402
 import gconst                                           # noqa: E402
 import houses                                           # noqa: E402
+import bridges                                          # noqa: E402
+import overpasses                                       # noqa: E402
+import portals                                          # noqa: E402
 import landmarks                                        # noqa: E402
 import worlddata                                        # noqa: E402
 
@@ -51,7 +54,7 @@ ROAD_STEP = 2.0
 SHOULDER_GRADE = 0.5        # a road's shoulder widens until it climbs at most this (a bed across a steep hillside)
 SHOULDER_MORE = 6.0         # ... by at most this many cells
 ZBASE = 4000.0              # world z of the session's reference elevation: room below for valleys and seas
-GEN_VERSION = 69  # bump when the output for the same input changes (invalidates cached chunks)
+GEN_VERSION = 75  # matched roads, SNP pylon and approach, terrain-checked portals and hall facades
 
 # ground classes, in the order of the texture palette of the base map (worldmap.py writes the same list)
 GROUND_CLASSES = ['GrassMediumType1', 'GrassMediumType11', 'DirtMediumType1', 'SandMediumType1', 'RocksMediumType1',
@@ -583,7 +586,8 @@ class Models:
 
 # ------------------------------------------------------------------------------------------------- generator
 class ChunkGenerator:
-    def __init__(self, grid, dem, data, models, elev0_m, options=None, log=print, real=()):
+    def __init__(self, grid, dem, data, models, elev0_m, options=None, log=print, real=(), plan=None):
+        self.plan = plan                                    # (13/12/2026) realbuildings.Plan: what a building is, or None
         self.grid, self.dem, self.data, self.models, self.log = grid, dem, data, models, log
         self.elev0 = float(elev0_m)
         self.opt = dict(tree_spacing=34.0, trees=True, buildings=True, smooth=1)
@@ -641,12 +645,27 @@ class ChunkGenerator:
             rings = [[(x + (u * c - v * s) * grid.upm, y + (u * s + v * c) * grid.upm) for u, v in ring]
                      for ring in [p['ring'] for p in lm.get('parts', ())] + lm['outline']]
             pts = [q for ring in rings for q in ring] + [(x, y)]
+            feet = ()
+            if lm['key'] == 'UFO':
+                # The model's origin is the eastern foot. Its single collision
+                # box and the restaurant outline do not cover the western leg.
+                feet = [(x - s * v * grid.upm, y + c * v * grid.upm)
+                        for v in (lm['foot'] - lm['half'], lm['foot'] + lm['half'])]
+                if rings:
+                    # In the mapped outline the centre of the saucer is a few
+                    # metres off the hand-aligned model. Test both footprints.
+                    mx, my = landmarks.middle(rings[0])
+                    dx = mx - x + (14*c + lm['foot']*s) * grid.upm
+                    dy = my - y + (14*s - lm['foot']*c) * grid.upm
+                    if math.hypot(dx, dy) < 12 * grid.upm:
+                        feet += [(a+dx, b+dy) for a, b in feet]
+                pts.extend(feet)
             name = landmarks.template(lm)
             models.sizes[name] = (L, W)
             if models.objects is not None:
                 models.objects.add(name)
             self.landmarks.append(dict(name=name, x=x, y=y, L=L, W=W, angle=lm['angle'], rings=rings, pad=lm.get('pad', lm['key'] != 'UFO'), ground=None,
-                                       H=lm['box'][2], found='solid' in lm, edge=LANDMARK_EDGE if 'solid' not in lm else 5.0 if max(L, W) > 800 else 3.0,
+                                       feet=feet, H=lm['box'][2], found='solid' in lm, edge=LANDMARK_EDGE if 'solid' not in lm else 5.0 if max(L, W) > 800 else 3.0,
                                        middles=[(*landmarks.middle(ring), abs(landmarks.area2(ring)) / 2) for ring in rings] if 'solid' in lm else (),
                                        bbox=(min(p[0] for p in pts), min(p[1] for p in pts), max(p[0] for p in pts), max(p[1] for p in pts))))
         self.props = {k: [m for m in names if models.has_object(m)] for k, names in PROP_SETS.items()}
@@ -769,6 +788,10 @@ class _Region:
                 rects.append([np.array([(cx + u * c - v * s, cy + u * s + v * c)
                                         for u, v in ((-L / 2, -W / 2), (L / 2, -W / 2), (L / 2, W / 2), (-L / 2, W / 2))])])
         self.pitch_mask = self.raster(rects, vertices=False) if rects else None
+        if gen.opt.get('road_profiles'):
+            def terrain(p):
+                return bilinear(self.E0, self.fx(p[:, 0]), self.fy(p[:, 1]))
+            self.mouths = portals.resolve(self.data, terrain, self.grid.upm)
         self._dry_roads()
         self._sidewalks()
         self._roads()
@@ -1497,6 +1520,8 @@ class _Region:
         """Is this house of the map a landmark, or a piece of one? (its own model stands there)"""
         for lm in self.landmarks:
             x0, y0, x1, y1 = lm['bbox']
+            if lm.get('feet') and bridges.pylon_part(b, lm['feet'], lm['angle'], self.grid.upm):
+                return True
             if not (x0 <= b.cx <= x1 and y0 <= b.cy <= y1):
                 continue
             if lm['found']:                                 # (its neighbours stand wall to wall with it: only what is it)
@@ -1550,7 +1575,10 @@ class _Region:
     def _buildings_prepare(self):
         self.brects = []
         seen = {}
+        doubled = self._doubled(self.data.buildings) if self.gen.solid else ()
         for b in sorted(self.data.buildings, key=lambda b: (round(b.cx, 2), round(b.cy, 2))):
+            if id(b) in doubled:
+                continue
             if b.area < 6 * self.grid.upm ** 2:                      # under 6 m2: a kiosk, a shrine, noise
                 continue
             if self.landmarks and self._in_landmark(b):
@@ -1576,6 +1604,26 @@ class _Region:
         # where the blocks of flats stand (a tower block next to them is one too: _estate_tower)
         self.flats_pts = [(b.cx, b.cy, b) for b, mr in self.brects
                           if getattr(b, 'block', False) or id(b) in self.panel_ids or self._flats_shape(b, mr[2], mr[3])]
+
+    def _doubled(self, buildings):
+        """(13/12/2026) The map has a big building twice: its outline, as high as its highest part, and the parts. Drawn both, the
+        Aupark was two walls in one place. Where the parts fill the outline they are the building; else the outline is, with the
+        parts that rise over it. -> the ids of those left out."""
+        out = set()
+        big = [b for b in buildings if b.area > 150.0 * self.grid.upm ** 2]
+        for b in big:
+            x0, y0, x1, y1 = b.bbox
+            ring = b.ring.tolist()
+            own = [o for o in buildings if o is not b and o.area < 0.97 * b.area and x0 <= o.cx <= x1 and y0 <= o.cy <= y1
+                   and o.bbox[0] > x0 - 4 and o.bbox[1] > y0 - 4 and o.bbox[2] < x1 + 4 and o.bbox[3] < y1 + 4
+                   and geo.point_in_poly(o.cx, o.cy, ring)]
+            if not own:
+                continue
+            if sum(o.area for o in own) > 0.90 * b.area:
+                out.add(id(b))
+            else:
+                out.update(id(o) for o in own if o.height_m <= b.height_m + 1.0)
+        return out
 
     def _attached(self, brects):
         """(04/12/2026, night) The ids of the buildings that stand wall to wall with another (within 1 m): a street
@@ -2133,6 +2181,8 @@ class _Region:
         self.culvert_ways = set()                              # id() of bridge ways drawn as ordinary roads
         self.stream_cut = np.zeros((self.rh, self.rw), bool)   # a brook under a road (a culvert): no water drawn
         roads = [r for r in self.roads if r.bridge]
+        flyovers = self.gen.opt.get('bridge_models') and self.gen.opt.get('overpasses', False)
+        profiles = flyovers and self.gen.opt.get('road_profiles')
         if not roads:
             return
         upm = self.grid.upm
@@ -2159,6 +2209,10 @@ class _Region:
                     for k, e in ends.get(key(tip), ()):
                         if k in used:
                             continue
+                        if flyovers and not overpasses.compatible(roads[k0], roads[k]):
+                            continue
+                        if profiles and (roads[k0].kind in worlddata.DRIVABLE) != (roads[k].kind in worlddata.DRIVABLE):
+                            continue
                         q = roads[k].pts.tolist()
                         q = q if e == 0 else q[::-1]
                         d1 = (tip[0] - prev[0], tip[1] - prev[1])
@@ -2175,6 +2229,9 @@ class _Region:
                     q = [tuple(p) for p in q[1:]]
                     pts = (q[::-1] + pts) if front else (pts + q)
             runs.append((np.asarray(pts, float), members))
+
+        if profiles:
+            runs = bridges.join_snp(self.grid, runs, landmarks.RECIPES['UFO'])
 
         # 2. outlines: runs on one straight bridge outline become one deck down its middle
         outlines = []
@@ -2195,6 +2252,7 @@ class _Region:
                 i = parent[i]
             return i
         dense = [_densify(p, 20.0) for p, _ in runs]
+        snp = [bridges.on_snp(self.grid, p, landmarks.RECIPES['UFO']['axis']) for p in dense] if flyovers else []
         boxes = [(d[:, 0].min(), d[:, 1].min(), d[:, 0].max(), d[:, 1].max()) for d in dense]
         for i in range(len(runs)):
             for j in range(i + 1, len(runs)):
@@ -2207,6 +2265,12 @@ class _Region:
                 rail_j = any(m.kind in ('rail', 'rail_side') for m in runs[j][1])
                 if rail_i != rail_j:
                     continue                                           # a railway bridge is a structure of its own
+                if profiles and not (snp[i] and snp[j]):
+                    # Preserve every vehicle axis, including divided urban roads.
+                    if any(runs[k][1][0].kind in worlddata.DRIVABLE for k in (i, j)):
+                        continue
+                if flyovers and not (snp[i] and snp[j]) and overpasses.separate(runs[i][1][0], runs[j][1][0]):
+                    continue
                 if _side_by_side(dense[i], dense[j], 60.0):             # within 15 m along most of the shorter
                     parent[find(j)] = find(i)
         clusters = {}
@@ -2214,9 +2278,23 @@ class _Region:
             clusters.setdefault(find(i), []).append(i)
         decks = []                                             # (pts, members, width units)
         for idx in clusters.values():
-            base = max(idx, key=lambda i: _length(runs[i][0]))
+            cars = [i for i in idx if runs[i][1][0].kind in worlddata.DRIVABLE] if profiles else []
+            base = max(cars or idx, key=lambda i: _length(runs[i][0]))
             line = dense[base]
             members = [m for i in idx for m in runs[i][1]]
+            if cars and snp[base]:
+                # The shared SNP deck has two roadways and galleries below.
+                # Keep the centre between the vehicle axes even if only one
+                # footway is present in this region.
+                offsets = [_mean_offset(line, dense[i]) for i in cars]
+                decks.append((_offset_line(line, (min(offsets) + max(offsets)) * .5), members, 28.0 * upm))
+                continue
+            if cars:
+                road = min(members, key=lambda r: r.rank)
+                if road.rtype in ('TwoLane', 'TwoLaneDarkDotted'):
+                    # Add only the two edge beams outside the road ribbon.
+                    decks.append((line, members, DRAWN_WIDTH[road.rtype] + 1.04 * upm))
+                    continue
             lo = hi = 0.0
             for i in idx:
                 hw = max(m.width for m in runs[i][1]) / 2.0
@@ -2227,19 +2305,33 @@ class _Region:
             decks.append((_offset_line(line, (lo + hi) / 2.0), members, hi - lo))
         # an outline wider than the roads on it (the footways were not mapped as ways): the outline's width
         for k, (pts, members, width) in enumerate(decks):
+            if profiles and any(m.kind in worlddata.DRIVABLE for m in members):
+                continue
             mid = pts[len(pts) // 2]
             for a, ring, (cx, cy, L, W, th), area in outlines:
                 if a.bbox[0] <= mid[0] <= a.bbox[2] and a.bbox[1] <= mid[1] <= a.bbox[3] and geo.point_in_poly(mid[0], mid[1], ring):
+                    # A common outline must not expand both carriageways across the median.
+                    if flyovers and (members[0].link or members[0].kind in overpasses.FAST) and W > 1.45 * width:
+                        break
                     if L > 1.5 * W and area > 0.6 * L * W and W > width:
                         decks[k] = (pts, members, min(float(W), width * 3.0))
                     break
 
         # 3. heights
         lowroads = [r for r in self.roads if not r.bridge]
+        if flyovers:
+            def approach_ground(q):
+                return float(bilinear(self.H, self.fx(q[0]), self.fy(q[1])))
+            decks = overpasses.order(decks, lowroads, approach_ground, upm)
+            joins = overpasses.junctions(decks, upm)
         wet = self.water_mask | self.stream_mask
         for pts, members, width in decks:
             seg = np.hypot(*np.diff(pts, axis=0).T)
             L = float(seg.sum())
+            if profiles and L < 6 * upm:
+                # The engine drops every span shorter than 6 m.
+                self.culvert_ways.update(id(m) for m in members)
+                continue
             if L < 8.0:
                 continue
             s_cum = np.concatenate([[0.0], np.cumsum(seg)])
@@ -2261,21 +2353,33 @@ class _Region:
                 clear = self.BRIDGE_CLEAR_RIVER if big else self.BRIDGE_CLEAR_BROOK
                 need[under] = np.maximum(need[under], level + clear)
             crossings = []
+            lower = overpasses.lower_decks(pts, self.bridge_specs, joins, upm) if flyovers else []
+            attached = {end for end, _, _ in joins.get(id(pts), ())} if flyovers else set()
+            intersect = overpasses.crossings if flyovers else _crossings
             bx0, bx1, by0, by1 = pts[:, 0].min(), pts[:, 0].max(), pts[:, 1].min(), pts[:, 1].max()
             for r in lowroads:
                 if r.bbox[2] < bx0 or r.bbox[0] > bx1 or r.bbox[3] < by0 or r.bbox[1] > by1:
                     continue
-                for X in _crossings(pts, r.pts):
+                for X in intersect(pts, r.pts):
                     k = int(np.argmin((xs - X[0]) ** 2 + (ys - X[1]) ** 2))
-                    if ss[k] < 60.0 or ss[k] > L - 60.0:
+                    inset = 2.5 * upm if flyovers else 60.0
+                    if ss[k] < inset or ss[k] > L - inset:
                         continue                                       # the road the bridge starts from
                     gz = float(bilinear(self.H, self.fx(np.array([X[0]])), self.fy(np.array([X[1]])))[0])
                     clear = self.BRIDGE_CLEAR_RAIL if r.kind in ('rail', 'rail_side') else self.BRIDGE_CLEAR_ROAD
                     need[k] = max(need[k], gz + clear)
+                    if flyovers:
+                        keep = abs(ss - ss[k]) <= .5 * r.width + upm
+                        need[keep] = np.maximum(need[keep], gz + clear + .5)
                     crossings.append((X, r))
             need = np.minimum(need, ground + 25.0)                         # a data error, not a 25 m viaduct
+            for other in lower:
+                for X in other.hits:
+                    k = int(np.argmin((xs - X[0]) ** 2 + (ys - X[1]) ** 2))
+                    clear = self.BRIDGE_CLEAR_RAIL if other.kind in overpasses.RAIL else self.BRIDGE_CLEAR_ROAD
+                    overpasses.raise_above(need, xs, ys, ss, k, other, width, clear + .75, upm)
             big = bool(under.any()) and self.water_mask[cj, ci].sum() * 5.0 / upm > 30.0
-            if not crossings and not big and L < 100.0 and all(m.kind not in ('rail', 'rail_side') for m in members):
+            if not crossings and not lower and not attached and not big and L < 100.0 and all(m.kind not in ('rail', 'rail_side') for m in members):
                 # a short bridge over a brook or a ditch: in reality a culvert or a slab level with the road - the road
                 # goes on over it, on the ground, which is filled in under it
                 self.culvert_ways.update(id(m) for m in members)
@@ -2289,7 +2393,7 @@ class _Region:
                 self.H[m] = np.maximum(self.H[m], fill[m])
                 self.stream_cut[m] = True
                 continue
-            overpass = bool(crossings) and not big
+            overpass = bool(crossings or lower) and not big
             # the deck: the line between its ends, lifted over every need and falling from it at most 4 %
             grade = 0.04 * (ss[1] - ss[0]) / upm
             dz = np.maximum(za + (zb - za) * ss / L, need)
@@ -2304,6 +2408,16 @@ class _Region:
                 tmpl = 'EuropeanBridgeTwoLane'     # over roads and railways a girder deck on piers, not stone arches
             self.bridge_specs.append(dict(pts=np.stack([xs, ys], 1), z=dz, width=width, rtype=main.rtype,
                                           rank=main.rank, tmpl=tmpl))
+            if self.gen.opt.get('bridge_models'):
+                spec = self.bridge_specs[-1]
+                style = bridges.ROAD
+                if flyovers:
+                    spec.update(line=pts, kind=main.kind, link=main.link, bounds=(bx0, by0, bx1, by1))
+                    if profiles:
+                        spec['surface'] = {'TwoLane': 2, 'TwoLaneDarkDotted': 4}.get(main.rtype, 0)
+                    style = (bridges.RAMP if main.link else bridges.MOTORWAY if main.kind in overpasses.FAST
+                             else bridges.OVERPASS if overpass or attached else bridges.ROAD)
+                bridges.describe(self.grid, spec, main.kind, lowroads + lower, landmarks.RECIPES['UFO']['axis'], style)
             img = Image.new('L', (self.rw, self.rh), 0)
             ImageDraw.Draw(img).line(list(zip((fi + 0.5).tolist(), (fj + 0.5).tolist())), fill=1,
                                      width=max(1, int(round(width / CELL_UNITS))))
@@ -2312,12 +2426,31 @@ class _Region:
                 self.bridge_ways.add(id(m))
             # 4. the approaches
             for end, outward in ((0, -1), (len(xs) - 1, 1)):
+                if (0 if end == 0 else -1) in attached:
+                    continue
                 rise = ends_z[0 if end == 0 else 1] - float(ground[end])
                 if rise < 0.3:
                     continue
                 E = (float(xs[end]), float(ys[end]))
                 back = (float(xs[end - outward]), float(ys[end - outward])) if len(xs) > 1 else E
                 self._embankment(E, back, ends_z[0 if end == 0 else 1], rise, width, crossings, lowroads)
+        if profiles:
+            for spec in self.bridge_specs:
+                linked = {end for end, _, _ in joins.get(id(spec['line']), ())}
+                for end in (0, -1):
+                    if end in linked:
+                        continue
+                    x, y = spec['pts'][end]
+                    ground = float(bilinear(self.H, self.fx(x), self.fy(y)))
+                    # Match the finished approach, after all nearby ramps have
+                    # been raised. Do not bend a span down into a water channel.
+                    delta = ground - spec['z'][end]
+                    if abs(delta) < .8:
+                        run = np.linalg.norm(spec['pts'] - spec['pts'][end], axis=1)
+                        reach = min(18 * upm, run.max() * .45)
+                        spec['z'] += delta * smoothstep(np.clip(1 - run / max(reach, 1), 0, 1))
+        if flyovers and joins:
+            overpasses.connect(self.bridge_specs, joins, upm)
 
     def _embankment(self, E, back, deck_z, rise, width, crossings, lowroads):
         """Raise the road leading away from a bridge end E (the deck is at deck_z, `rise` m above the ground) on an
@@ -2388,7 +2521,9 @@ class _Region:
         # behind the abutment (under the deck) stays as it is
         o = chain[1] - chain[0]
         o /= (np.hypot(*o) or 1.0)
-        front = ((gx - E[0]) * o[0] + (gy - E[1]) * o[1]) >= -2.0
+        # Cover the four terrain samples interpolated at the abutment.
+        inset = CELL_UNITS * math.sqrt(2) if self.gen.opt.get('road_profiles') else 2.0
+        front = ((gx - E[0]) * o[0] + (gy - E[1]) * o[1]) >= -inset
         T = deck_z - self.RAMP_GRADE * sc / upm
         wc = np.clip(1.0 - np.maximum(0.0, dmin - hw) / fall, 0.0, 1.0) * front
         sub = self.H[j0:j1, i0:i1]
@@ -2738,6 +2873,16 @@ class _Region:
         """(04/12/2026) A portal (the game's TrainTunnel: a rock face with the mouth) where a railway or a road goes
         into a tunnel: at each end of a tunnel line that meets an open track of its own sort, the mouth towards the
         open track, the rock over the tunnel. The tunnel itself is not drawn (a train or a unit stops at the mouth)."""
+        if self.gen.opt.get('road_profiles'):
+            for x, y, angle, rail, road in self.mouths:
+                i, j = int(round(float(self.fx(x)))), int(round(float(self.fy(y))))
+                if not (0 <= i < self.rw and 0 <= j < self.rh) or self.wet[j, i] or self.deck_mask[j, i]:
+                    continue
+                if self._near_landmark(x, y, 3 * self.grid.upm):
+                    continue
+                name = 'TrainTunnel' if rail else 'GXRoadPortal'
+                self.spots.append((name, x, y, angle, 9, 30., True, .6, DRAWN_WIDTH.get(road, 31.5)))
+            return
         upm = self.grid.upm
         rails = ('rail', 'rail_side')
         tun = [q for q in getattr(self.data, 'tunnels', ())
@@ -3024,7 +3169,8 @@ class _Region:
         heights = gen.z_of(self.H[j0:j0 + n, i0:i0 + n]).astype('<f4')
         ground = self.cls[j0:j0 + n, i0:i0 + n].astype(np.uint8)
 
-        roads = self._chunk_roads(ox, oy, n, sid)
+        links = [] if gen.opt.get('bridge_models') else None
+        roads = self._chunk_roads(ox, oy, n, sid, links)
         objects = []
         if gen.opt['buildings']:
             objects += self._chunk_buildings(ox, oy, n, sid)
@@ -3051,8 +3197,10 @@ class _Region:
         for z, flags, pts in water:
             out.append(struct.pack('<fB3xI', z, flags, len(pts)))
             out.append(np.asarray(pts, '<f4').tobytes())
-        # (12/12/2026) the houses' simple bodies, for afar (houses.py); last: what an older reader does not look at
+        # Optional sections, in wire order.
         out.append(houses.section(self, self.__dict__.get('_plain_houses', {}).get((ox, oy), []), ox, oy))
+        if links is not None:
+            out.append(bridges.section(self, ox, oy, links))
         return b''.join(out)
 
     def _z_at(self, x, y):
@@ -3092,7 +3240,7 @@ class _Region:
         return [np.asarray(pc) for pc in pieces if len(pc) >= 2]
 
     # ---- road ribbons, cut exactly at the chunk edge
-    def _chunk_roads(self, ox, oy, n, sid):
+    def _chunk_roads(self, ox, oy, n, sid, links=None):
         size = n * CELL_UNITS
         out = []
         for r in self.roads:                                   # minor first: major roads are drawn on top
@@ -3146,7 +3294,8 @@ class _Region:
                 hw = (r.width / 2) / cosh
                 left, right = p + vn * hw[:, None], p - vn * hw[:, None]
                 s = np.concatenate([[0.0], np.cumsum(ln)])
-                if r.bridge:
+                elevated = r.bridge and id(r) not in getattr(self, 'culvert_ways', ())
+                if elevated:
                     # the deck: a straight line between the ground at the bridge's two ends (on the banks), whichever
                     # chunk this piece of it is in; the type is the Roads.ini bridge the game builds for this road
                     a, b = r.pts[0], r.pts[-1]
@@ -3160,7 +3309,7 @@ class _Region:
                     rz = self._z_at(right[:, 0] + ox, right[:, 1] + oy)
                     type_id = sid(rt)
                 rec =np.stack([left[:, 0], left[:, 1], lz, right[:, 0], right[:, 1], rz, s], axis=1)
-                out.append((type_id, min(r.rank, 255), ROAD_FLAG_BRIDGE if r.bridge else 0, float(r.width), rec))
+                out.append((type_id, min(r.rank, 255), ROAD_FLAG_BRIDGE if elevated else 0, float(r.width), rec))
         # bridge decks: their own line (the middle of a bridge outline, or the road), height and true width
         for b in getattr(self, 'bridge_specs', ()):
             P = b['pts']
@@ -3186,7 +3335,9 @@ class _Region:
                 left, right = run + vn * hw, run - vn * hw
                 s = np.concatenate([[0.0], np.cumsum(ln)])
                 rec = np.stack([left[:, 0], left[:, 1], z, right[:, 0], right[:, 1], z, s], axis=1)
-                out.append((type_id, min(b['rank'], 255), ROAD_FLAG_BRIDGE, float(b['width']), rec))
+                if links is not None:
+                    links.append((len(out), b['bid']))
+                out.append((type_id, min(b['rank'], 255), ROAD_FLAG_BRIDGE | b.get('surface', 0), float(b['width']), rec))
         # painted lines: whole, in the chunk that holds the middle of their bounding box (the road buffer drapes them on
         # the ground; only their points matter, so they are not densified - no point for another line to snap to)
         for rtype, width, P in getattr(self, 'marks', ()):
@@ -3219,7 +3370,8 @@ class _Region:
         air = self._air_class(b)                            # (05/12/2026) a hangar, a terminal
         if air is not None:
             return air
-        flats = self._flats_shape(b, L, W) or self._estate_tower(b, L, W)
+        hall = houses.hall_shape(area_m2, L / upm, W / upm, b.height_m)
+        flats = not hall and (self._flats_shape(b, L, W) or self._estate_tower(b, L, W))
         for kind, px, py in self.data.pois:
             if b.bbox[0] <= px <= b.bbox[2] and b.bbox[1] <= py <= b.bbox[3] and \
                     geo.point_in_poly(px, py, b.ring.tolist()):
@@ -3247,6 +3399,8 @@ class _Region:
             return 'shed'
         if ctx in ('civic', 'hospital') and area_m2 > 200:
             return ctx
+        if hall and ctx != 'res':
+            return 'industrial'
         # (04/12/2026, night) AN OLD TOWN's house: wall to wall with its neighbours or of an irregular shape, at most
         # ~7 floors - a European town house, not a panel block (a city's historic centre was all panel blocks)
         if self._old_town(b, L, W):
@@ -3362,6 +3516,8 @@ class _Region:
         deep (a house is seldom 24 m long)."""
         upm = self.grid.upm
         Lm, Wm, area_m2 = max(L, W) / upm, min(L, W) / upm, b.area / upm ** 2
+        if houses.hall_shape(area_m2, Lm, Wm, b.height_m):
+            return False
         return (b.height_m >= 11.5 or (b.height_m == 0 and area_m2 > 260 and Wm > 9) or
                 ((b.height_m == 0 or b.height_m >= 8) and Lm >= 24 and Wm >= 9))
 
@@ -3457,9 +3613,9 @@ class _Region:
             special = self._apt_pieces(cx, cy, L, W, th) if cls == 'apt' else \
                 self._gas_station(cx, cy, L, W, th, seed) if cls == 'fuel' else None
             plain = (b, (cx, cy, L, W, th), cls, base_id & 0xFFFFFFFFFFFFFF, seed)     # (12/12/2026) its simple body (houses.py)
-            # (13/12/2026) a big one, or one of several models: one body near too, its objects (the boxes) unseen
+            # (13/12/2026) its own body near too, its objects (the boxes) unseen: the same house from afar and near
             solid_ok = self.gen.solid and cls not in houses.NOT_SOLID
-            if special and solid_ok and (len(special) > 1 or b.area > houses.SOLID_M2 * g.upm ** 2):
+            if special and solid_ok:
                 self._solid(out, found, plain, special[0][0], base_id, ox, oy, sid)
                 continue
             plain += (None,)
@@ -3535,7 +3691,7 @@ class _Region:
             # a footprint much longer / wider than the model becomes a row (or a grid) of models
             nl = max(1, min(8, int(round(L / ml)))) if L > ml * 1.6 else 1
             nw = max(1, min(4, int(round(W / mw)))) if W > mw * 1.7 else 1
-            if solid_ok and cls not in houses.NOT_SOLID and (nl * nw > 1 or b.area > houses.SOLID_M2 * g.upm ** 2):
+            if solid_ok and cls not in houses.NOT_SOLID:
                 found.pop()
                 self._solid(out, found, plain[:-1], name, base_id, ox, oy, sid)
                 continue
@@ -3650,12 +3806,13 @@ class _Region:
             name, x, y, ang, salt, gap, road_ok = sp[:7]
             pad_max = sp[7] if len(sp) > 7 else 0.6         # (05/12/2026) a fence may stand beside a building's pad
             if ox <= x < ox + size and oy <= y < oy + size:
-                if name == 'TrainTunnel':                     # (04/12/2026) a portal stands in its hillside, always
-                    if gen.models.has_object(name):
+                if name in ('TrainTunnel', 'GXRoadPortal'):
+                    if name == 'GXRoadPortal' or gen.models.has_object(name):
                         ix, iy = int(round(x)), int(round(y))
                         z = float(self._z_at(np.array([x]), np.array([y]))[0])
                         oid = (3 << 60) | ((salt & 0xF) << 52) | ((ix & 0x3FFFFFF) << 26) | (iy & 0x3FFFFFF)
-                        out.append((sid(name), KIND_PROP, 0, x - ox, y - oy, z, ang % math.tau, 1.0, oid))
+                        scale = sp[8] if name == 'GXRoadPortal' else 1.0
+                        out.append((sid(name), KIND_PROP, 0, x - ox, y - oy, z, ang % math.tau, scale, oid))
                     continue
                 names = P.get(name)
                 if names is None:
@@ -3962,5 +4119,7 @@ def parse(payload):
         z, wflags, npts = struct.unpack_from('<fB3xI', payload, p); p += 12
         pts = np.frombuffer(payload, '<f4', npts * 2, p).reshape(npts, 2); p += 8 * npts
         water.append(dict(z=z, flags=wflags, pts=pts))
+    bodies, p = houses.parse_section(payload, p)
+    decks, p = bridges.parse(payload, p, roads)
     return dict(version=version, flags=flags, cx=cx, cy=cy, n=n, strings=strings, heights=heights, ground=ground,
-                roads=roads, objects=objects, water=water, houses=houses.parse(payload, p), size=p)
+                roads=roads, objects=objects, water=water, houses=bodies, bridges=decks, size=p)

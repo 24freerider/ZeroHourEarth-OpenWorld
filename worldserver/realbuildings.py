@@ -11,14 +11,17 @@ ones alone (landmarks.json) and the rest comes the next time.
 
     python realbuildings.py LAT LON         what is found round a place
 """
+import base64
 import gzip
 import json
 import math
 import os
 import sys
 import time
+import zlib
 
-from PIL import ImageColor
+import numpy as np
+from PIL import Image, ImageColor, ImageDraw
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, '..', 'generator'))
@@ -383,6 +386,106 @@ def _same(e, h):
     u, v = dx * c + dy * s, -dx * s + dy * c
     by = 45.0 if h['key'] == 'UFO' else 4.0                 # (its saucer hangs beside the foot its box is of)
     return abs(u) < h['box'][0] / 2 + by and abs(v) < h['box'][1] / 2 + by
+
+
+# ---- WHAT EVERY BUILDING IS (13/12/2026, the owner: "some blocks of flats have walls of glass, and the Aupark looks like a block of
+# flats"). The map's tiles give a footprint and a height; Overture's the same footprints with their use, storeys, colour and
+# material. A picture of the place, a cell each PLAN_M metres: the number of what stands there.
+PLAN_VERSION = 1
+PLAN_M = 4.0
+USES = {}
+for _use, _classes in dict(
+        flats='apartments residential dormitory', office='office hotel government embassy',
+        trade='commercial retail supermarket department_store mall shop', parking='parking',
+        works='industrial warehouse factory manufacture hangar storage_tank transformer_tower depot',
+        hall='sports_hall sports_centre stadium grandstand pavilion',
+        public='school university college kindergarten hospital civic public library fire_station train_station clinic',
+        house='house detached semidetached_house terrace bungalow villa farm cabin hut', shed='garage garages shed carport service kiosk roof',
+        church='church cathedral chapel basilica monastery mosque synagogue temple').items():
+    USES.update(dict.fromkeys(_classes.split(), _use))
+SUBTYPES = dict(residential='flats', commercial='trade', industrial='works', education='public', medical='public', civic='public',
+                transportation='public', religious='church', outbuilding='shed')
+
+
+class Plan:
+    """at(lat, lon) -> (use, storeys, '#rrggbb' or '', material), or None: nobody said anything of what stands there."""
+
+    def __init__(self, kept):
+        self.x0, self.y0, self.k = kept['x0'], kept['y0'], kept['k']
+        self.table = kept['table']
+        raw = np.frombuffer(zlib.decompress(base64.b64decode(kept['plan'])), '<u2')
+        self.plan = raw.reshape(kept['size'][1], kept['size'][0])
+
+    def at(self, lat, lon):
+        n = (1 << overture.Z) * EXTENT
+        x = (lon + 180.0) / 360.0 * n
+        y = (1 - math.asinh(math.tan(math.radians(lat))) / math.pi) / 2 * n
+        i, j = int((x - self.x0) * self.k), int((y - self.y0) * self.k)
+        if not (0 <= j < self.plan.shape[0] and 0 <= i < self.plan.shape[1]) or not self.plan[j, i]:
+            return None
+        return self.table[self.plan[j, i] - 1]
+
+
+def what(props):
+    """(use, storeys, colour, material) of one building's properties; None: nothing said."""
+    kind, sub = str(props.get('class') or ''), str(props.get('subtype') or '')
+    use = USES.get(kind) or SUBTYPES.get(sub, '')
+    if use == 'flats' and not kind and (props.get('num_floors') or 3) < 3:
+        use = 'house'
+    floors = int(min(200, max(0, props.get('num_floors') or 0)))
+    material = str(props.get('facade_material') or '')
+    paint = colour(props.get('facade_color')) or ''
+    return (use, floors, paint, material) if use or floors or paint or material else None
+
+
+def plan(world, grid, ask=True):
+    """The place's Plan, or None (no answer yet: the houses are guessed at, as everywhere the map says nothing)."""
+    if int(world.cfg.get('real_buildings', MOST)) <= 0:
+        return None
+    name = ('landmarks', f'{grid.key}_plan{PLAN_VERSION}.json.gz')
+    raw = world.cache.read(*name)
+    if raw is not None:
+        try:
+            return Plan(json.loads(gzip.decompress(raw)))
+        except (ValueError, OSError, EOFError, KeyError, zlib.error):
+            pass
+    if not ask:
+        return None
+    t = time.perf_counter()
+    source = overture.Buildings(world.cache, world.net, world.log)
+    x0, y0, x1, y1 = tile_box(grid)
+    keys = [(x, y) for y in range(y0, y1 + 1) for x in range(x0, x1 + 1)]
+    tiles = dict(zip(keys, world.io_pool.map(lambda k: source.tile(*k), keys)))
+    if any(v is None for v in tiles.values()):
+        return None                                         # (kept only whole: what a house looks like must not change between visits)
+    k = EARTH * math.cos(math.radians(grid.lat0)) / ((1 << overture.Z) * EXTENT) / PLAN_M      # cells a pixel of the tiles
+    size = [int((b - a + 1) * EXTENT * k) + 1 for a, b in ((x0, x1), (y0, y1))]
+    im = Image.new('I', size, 0)
+    pen = ImageDraw.Draw(im)
+    numbers, shapes = {}, []
+    for (tx, ty), data in tiles.items():
+        for _, (extent, feats) in (mvt.decode(data, {'building'}) if data else {}).items():
+            q = EXTENT / extent * k
+            ox, oy = (tx - x0) * EXTENT * k, (ty - y0) * EXTENT * k
+            for gtype, polys, props in feats:
+                it = what(props) if gtype == 3 and not props.get('is_underground') else None
+                if it is None:
+                    continue
+                for poly in polys:
+                    ring = [(ox + p[0] * q, oy + p[1] * q) for p in poly[0]]
+                    if len(ring) >= 3:
+                        shapes.append((-area(ring), ring, it))
+    shapes.sort(key=lambda s: s[:2])                        # (the small ones over the big)
+    for _, ring, it in shapes:
+        number = numbers.setdefault(it, len(numbers) + 1)
+        if number < 65535:
+            pen.polygon(ring, fill=number)
+    cells = np.asarray(im).astype('<u2')
+    kept = dict(x0=x0 * EXTENT, y0=y0 * EXTENT, k=k, size=size, table=list(numbers)[:65534],
+                plan=base64.b64encode(zlib.compress(cells.tobytes(), 6)).decode('ascii'))
+    world.cache.write(gzip.compress(json.dumps(kept, separators=(',', ':')).encode('utf-8'), 1, mtime=0), *name)
+    world.log(f'what the buildings are: {len(shapes)} known round the place, {time.perf_counter() - t:.1f} s')
+    return Plan(kept)
 
 
 def around(world, grid, ask=True):

@@ -95,6 +95,10 @@ Protocol 16 (12/12/2026): the real world goes on past a skirmish's arena. OPENED
 (12/12/2026, protocol 17) 22 BUILDINGS: u16 the cells between the samples of the horizon's finest grid -> 119 BUILDINGS: u32 raw size,
 zlib(the place's real buildings as light bodies, for where they are no objects: past the window, in the zoomed-out view - farmodels.py)
 (13/12/2026, protocol 19) OPEN outside a skirmish gives SOLID houses (houses.py); 23 SIGHTS: u16 as BUILDINGS' -> 120 SIGHTS (sights.py)
+(13/12/2026, protocol 20) OPEN outside a skirmish adds BRG1 after HSE1 in each chunk (bridges.py).
+(13/12/2026, protocol 21) BRG1 styles 4..6 for elevated carriageways, ramps and overpasses.
+(13/12/2026, protocol 22) Bridge road flags 2 and 4 select TwoLane and TwoLaneDarkDotted.
+GXRoadPortal props carry road width in scale and face the open road. Open World only.
 (12/12/2026) 30 RELIEVE, from a newly started server to one that still runs: string its code's stamp -> 130 RELIEVED u8: 1 the
 old one ends (its code is another, no game is connected), 0 it stays. Before, an old server kept the port after an update.
 Protocol 9: SITES (the conquest's real infrastructure, sites.py):
@@ -131,7 +135,7 @@ import skirmish                                         # noqa: E402
 import arenapack                                        # noqa: E402
 from world import World                                 # noqa: E402
 
-PROTOCOL = 19
+PROTOCOL = 22
 LAYER_BUILDINGS, LAYER_ROADS, LAYER_TREES, LAYER_ZOMBIES, LAYER_CONQUEST = 1, 2, 4, 8, 16
 CONQUEST_ARMY_SHIFT = 5                                 # protocol 6: bits 5-6 the conquest army, 0 A, 1 C, 2 G
 LAYER_SKIRMISH = 128                                    # protocol 13: a skirmish (skirmish.py): its own base map
@@ -675,6 +679,9 @@ class Connection:
             return
         try:
             opts = dict(buildings=bool(layers & LAYER_BUILDINGS), trees=bool(layers & LAYER_TREES),
+                        bridge_models=self.game_protocol >= 20 and not layers & LAYER_SKIRMISH,
+                        overpasses=self.game_protocol >= 21 and not layers & LAYER_SKIRMISH,
+                        road_profiles=self.game_protocol >= 22 and not layers & LAYER_SKIRMISH,
                         solid=self.game_protocol >= 19 and not layers & LAYER_SKIRMISH)     # (houses.py: one piece near too)
             # the place the skirmish's menu showed: its session, workers and arena go on
             kept = took = None
