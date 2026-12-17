@@ -341,7 +341,7 @@ class Connection:
             self.preparing = self.game_protocol >= 12
             if self.preparing:
                 threading.Thread(target=self._status, args=(self.generation,), daemon=True, name='status').start()
-            threading.Thread(target=self._open, args=(rid, lat, lon, name, self.generation, window, layers, match),
+            threading.Thread(target=self._open, args=(rid, lat, lon, name, self.generation, window, layers, match, look),
                              daemon=True).start()
         elif mtype == M_ARENA:
             lat, lon, window, want, move, given, cx0, cy0 = struct.unpack_from('<ddHBBBii', p, 0)
@@ -663,7 +663,7 @@ class Connection:
         log(f'search "{query}": {len(places)} place(s)')
         self.send(R_PLACES, rid, b''.join(out))
 
-    def _open(self, rid, lat, lon, name, generation, window, layers, wanted=None):
+    def _open(self, rid, lat, lon, name, generation, window, layers, wanted=None, look=0):
         t = time.perf_counter()
         # 27/11/2026: up to 51 (8 km) - the game's pathfinder zones are 24 bits now
         if not (3 <= window <= 51) or window % 2 == 0:
