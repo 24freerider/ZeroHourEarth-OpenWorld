@@ -71,7 +71,7 @@ ZOMBIE_INI = ('humvee_shop.ini', 'zombie_tiers.ini')
 # (05/12/2026: and the aircraft parked on the airfields' aprons - airfield.ini, chunkgen._airfield_spots)
 # (11/12/2026: and the civilian buildings a dozer makes - structures.ini, GXTerrainWork's STRUCTURES row)
 # (12/12/2026: the real buildings are the place's own - put_buildings)
-COMMON_INI = ('skynuke.ini', 'bombers.ini', 'airfield.ini', 'structures.ini')
+COMMON_INI = ('skynuke.ini', 'bombers.ini', 'airfield.ini', 'structures.ini', 'power.ini')     # (17/12/2026) power lines
 
 
 def ini_sources(zombie=False, conquest=''):

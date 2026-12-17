@@ -221,6 +221,7 @@ class Prebake:
         for k in tiles:                                     # what the box left out: tile by tile, as always
             ex.pitches(data.z, *k)
             ex.squares(data.z, *k)
+            ex.elements('power', data.z, *k)                # (17/12/2026) the power lines
             if data.aero_relevant(*k):                      # (05/12/2026) an airfield's tile (or next to one)
                 ex.elements('aero', data.z, *k)
 
@@ -306,7 +307,7 @@ class Prebake:
         for k in data._tile_range(b[0] * cu - 400.0, b[1] * cu - 400.0, (b[0] + BLOCK) * cu + 400.0, (b[1] + BLOCK) * cu + 400.0):
             if k in ready:
                 continue
-            if all(cache.exists('osm', what, data.z, k[0], f'{k[1]}.json') for what in ('pitch', 'square')) and \
+            if all(cache.exists('osm', what, data.z, k[0], f'{k[1]}.json') for what in ('pitch', 'square', 'power')) and \
                     (not data.aero_relevant(*k) or cache.exists('osm', 'aero', data.z, k[0], f'{k[1]}.json')):
                 ready.add(k)
             else:

@@ -12,6 +12,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'worldserver'))
 import arenapack
 import bridges
 import chunkgen
+import corridors
 import houses
 import landmarks
 import portals
@@ -36,6 +37,16 @@ def region(custom=True):
                worlddata.Road('rail', np.array([[950., 50.], [950., 600.]]), False, grid.upm)]
     r._bridges()
     return r
+
+
+def whole(r, ground=lambda x, y: np.full(np.shape(x), 105.)):
+    """The map and the elevation corridors.py reads, round the region's roads: one tile that has them all."""
+    grid = r.grid
+    r.gen.data = SimpleNamespace(_tile_range=lambda *box: [(0, 0)], tile=lambda *k: SimpleNamespace(
+        ok=True, roads=r.roads, water=[], waterlines=[]))
+    r.gen.dem = SimpleNamespace(sample=lambda lat, lon, z: np.asarray(ground(*grid.to_units(lat, lon)), float))
+    r.gen.demz = 0
+    r.gen.corridors = corridors.Corridors(r.gen)
 
 
 def snp(reverse=False):
@@ -69,8 +80,64 @@ class TestRoadProfiles(unittest.TestCase):
         r.gen.opt.update(overpasses=True, road_profiles=True)
         r.roads = roads
         r.H[:] = 105.
+        whole(r)
         r._bridges()
         return r
+
+    def test_long_viaduct_is_the_same_from_every_region(self):
+        valley = lambda x, y: 160. - .01 * x - 40. * np.clip(np.minimum(x - 200., 11800. - x) / 400., 0., 1.) + 3. * np.sin(x / 90.)
+        ways = [way('motorway', [(x, y), (x + 2400, y)], layer=l) for y in (300, 360) for x, l in ((0, 1), (2400, 2), (4800, None), (7200, 1), (9600, 1))]
+        ways += [way('residential', [(5000, 0), (5000, 900)], bridge=False)]
+        got = {}
+        for gi in (-64, 500, 1000):
+            r = region()
+            r.gi0, r.x0, r.x1 = gi, gi * 10., (gi + r.rw - 1) * 10.
+            r.gen.opt.update(overpasses=True, road_profiles=True)
+            # as _Region.gather: only the ways that reach into it (the map has them all)
+            r.roads = ways
+            whole(r, valley)
+            r.gen.data.tile = lambda *k: SimpleNamespace(ok=True, roads=ways, water=[], waterlines=[])
+            r.roads = [w for w in ways if w.bbox[2] > r.x0 and w.bbox[0] < r.x1]
+            r.H = valley(*np.meshgrid(r.x0 + np.arange(r.rw) * 10., r.y0 + np.arange(r.rh) * 10.))
+            r._bridges()
+            got[gi] = {s['bid']: s for s in r.bridge_specs}
+        first = got[-64]
+        self.assertEqual(set(first), set(got[500]))
+        self.assertEqual(set(first), set(got[1000]))
+        for bid, s in first.items():
+            for g in got.values():
+                np.testing.assert_array_equal(s['pts'], g[bid]['pts'])
+                np.testing.assert_array_equal(s['z'], g[bid]['z'])
+        for y in (300, 360):
+            row = sorted((s for s in first.values() if abs(s['pts'][0, 1] - y) < 1), key=lambda s: s['pts'][0, 0])
+            self.assertGreater(len(row), 3)
+            for a, b in zip(row, row[1:]):
+                np.testing.assert_array_equal(a['pts'][-1], b['pts'][0])
+                self.assertEqual(a['z'][-1], b['z'][0])
+            z = np.concatenate([s['z'] for s in row])
+            self.assertLess(np.abs(np.diff(z)).max() / (corridors.STEP / 4), .051)
+        # both ways of the motorway at one height
+        ends = [s['z'][0] for s in first.values() if s['pts'][0, 0] < 1]
+        self.assertAlmostEqual(*ends)
+
+    def test_cobbled_bridge_is_the_games_stone_one(self):
+        road = lambda kind: [way(kind, [(0, 300), (200, 300)], bridge=False), way(kind, [(200, 300), (900, 300)]),
+                             way(kind, [(900, 300), (1800, 300)], bridge=False), way('residential', [(550, 0), (550, 900)], bridge=False)]
+        for kind, stone in (('street_cobble', True), ('primary', False)):
+            c = chunkgen.parse(self.profile(road(kind)).payload(0, 0))
+            deck, = [q for q in c['roads'] if q['flags'] & 1]
+            self.assertEqual(deck['type'] == 'EuropeanBridge', stone)
+            self.assertEqual(len(c['bridges']), 0 if stone else 1)
+
+    def test_deck_clears_what_it_crosses(self):
+        r = self.profile([way('primary', [(0, 300), (200, 300)], bridge=False), way('primary', [(200, 300), (900, 300)]),
+                          way('primary', [(900, 300), (1800, 300)], bridge=False),
+                          way('rail', [(550, 0), (550, 900)], bridge=False)])
+        s, = r.bridge_specs
+        k = np.argmin(abs(s['pts'][:, 0] - 550))
+        self.assertGreaterEqual(s['z'][k], 105 + corridors.CLEAR_RAIL - .1)
+        for i in (0, -1):
+            self.assertAlmostEqual(float(r._z_at(*s['pts'][i])), r.gen.z_of(s['z'][i]), delta=.3 * r.grid.upm)
 
     def test_divided_urban_road_and_real_join(self):
         roads = []
@@ -85,7 +152,7 @@ class TestRoadProfiles(unittest.TestCase):
         self.assertEqual(len(r.bridge_specs), 2)
         self.assertEqual(sorted(s['pts'][0, 1] for s in r.bridge_specs), [257, 307])
         for spec in r.bridge_specs:
-            self.assertAlmostEqual(spec['width'] - 1.04 * r.grid.upm, chunkgen.DRAWN_WIDTH[spec['rtype']])
+            self.assertAlmostEqual(spec['width'] - 1.04 * r.grid.upm, 32.0)
             for i in (0, -1):
                 self.assertAlmostEqual(float(r._z_at(*spec['pts'][i])), r.gen.z_of(spec['z'][i]), delta=.3*r.grid.upm)
         decks = [s for s in chunkgen.parse(r.payload(0, 0))['roads'] if s['flags'] & 1]
@@ -129,6 +196,7 @@ class TestRoadProfiles(unittest.TestCase):
         r.gen.opt.update(overpasses=True, road_profiles=True)
         r.roads = roads
         r.H[:] = 105.
+        whole(r)
         r._bridges()
         self.assertEqual(len(r.bridge_specs), 1)
         deck = r.bridge_specs[0]

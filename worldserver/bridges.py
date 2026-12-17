@@ -137,13 +137,22 @@ def describe(grid, spec, kind, lowroads, snp_axis, style_hint=ROAD):
 def section(region, ox, oy, links):
     out = []
     for b in getattr(region, 'bridge_specs', ()):
-        if b['owner'] != (ox, oy):
-            continue
         p, u = b['pts'], region.grid.upm
+        if b.get('stone'):
+            continue                                           # (the game's stone bridge: corridors.py)
+        if b.get('shared'):
+            # (13/12/2026, corridors.py) the same deck from every region: in each chunk it crosses, so it is there
+            # whichever of them the game has (it keeps one of an id)
+            size = region.grid.chunk_units
+            lo, hi = p.min(axis=0) - b['width'], p.max(axis=0) + b['width']
+            if hi[0] < ox or hi[1] < oy or lo[0] > ox + size or lo[1] > oy + size:
+                continue
+        elif b['owner'] != (ox, oy):
+            continue
         points = np.empty((len(p), 5), dtype='<f4')
         points[:, :2] = p - (ox, oy)
         points[:, 2] = region.gen.z_of(b['z'])
-        points[:, 3] = region._z_at(*p.T) - u
+        points[:, 3] = region.gen.z_of(b['floor']) if b.get('shared') else region._z_at(*p.T) - u
         points.view('<u4')[:, 4] = b['support']
         out.append(BODY.pack(b['bid'], b['width'], u, b['style'], len(p)) + points.tobytes())
     return HEAD.pack(b'BRG1', len(links), len(out)) + b''.join(LINK.pack(*q) for q in links) + b''.join(out)

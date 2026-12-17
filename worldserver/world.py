@@ -230,6 +230,7 @@ class Session:
         self.cache_parts = ('chunks', self.grid.key, f'v{chunkgen.GEN_VERSION}_e{int(self.elev0)}_t{int(opts["tree_spacing"])}'
                             + (f'_no{layers}' if layers else '') + ('_s' if opts.get('solid') else '') + ('_k' if self.plan is not None else '')
                             + ('_roads' if opts.get('road_profiles') else '_ovp' if opts.get('overpasses') else '_brg' if opts.get('bridge_models') else '')
+                            + ('_w' if opts.get('wires') else '') + ('' if opts.get('power', True) else '_np')
                             + (f'_b{zlib.crc32("".join(b["code"] for b in self.buildings).encode()):08x}' if self.buildings else ''))
         self.far = farterrain.FarTerrain(self)      # the horizon (M_FARTERRAIN)
         # the chunk cache under its limit (config chunk_cache_gb), this place kept; on a thread: it walks the disk

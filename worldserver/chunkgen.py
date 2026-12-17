@@ -34,9 +34,11 @@ import geo                                              # noqa: E402
 import gconst                                           # noqa: E402
 import houses                                           # noqa: E402
 import bridges                                          # noqa: E402
+import corridors                                        # noqa: E402
 import overpasses                                       # noqa: E402
 import portals                                          # noqa: E402
 import landmarks                                        # noqa: E402
+import powerart                                         # noqa: E402
 import worlddata                                        # noqa: E402
 
 from worldgrid import CELL_UNITS
@@ -50,11 +52,15 @@ PAD_REACH = 30              # a building levels the ground at most this many cel
 # house. Past this the building stands a little into the slope instead; a road bed takes at most this much (less
 # for a path: its shoulder is narrow), so no step is steeper than ~35 degrees
 PAD_STEP = 2.5
+# (13/12/2026) a main road is built level: the elevation of a town has its flyovers and roofs in it, and the road went
+# over each. Smoothed much wider, and it may lie this far (m) off the ground of the map
+MAIN_ROADS = ('primary', 'secondary', 'tertiary')        # (a motorway in the hills was no better for it: its ends at the bridges)
+MAIN_STEP = 3.0
 ROAD_STEP = 2.0
 SHOULDER_GRADE = 0.5        # a road's shoulder widens until it climbs at most this (a bed across a steep hillside)
 SHOULDER_MORE = 6.0         # ... by at most this many cells
 ZBASE = 4000.0              # world z of the session's reference elevation: room below for valleys and seas
-GEN_VERSION = 75  # matched roads, SNP pylon and approach, terrain-checked portals and hall facades
+GEN_VERSION = 82  # power lines: pylons and poles (Overpass), concrete poles with lamps along town streets; their wires (PWL1), a drop to each house; what each wire hangs on
 
 # ground classes, in the order of the texture palette of the base map (worldmap.py writes the same list)
 GROUND_CLASSES = ['GrassMediumType1', 'GrassMediumType11', 'DirtMediumType1', 'SandMediumType1', 'RocksMediumType1',
@@ -160,10 +166,75 @@ PROP_SETS = {'graves': ['Tombstones01', 'Tombs'], 'crypt': ['Crypt01'], 'play': 
 PROP_KERB_ROADS = {'residential', 'living_street', 'tertiary', 'secondary', 'street_marked', 'street_unmarked',
                    'unclassified', 'service'}
 LAMP_ROADS = PROP_KERB_ROADS - {'service'}
+POWER_OBJECTS = {'pole': 'EARTH_PowerPole', 'pylon25': 'EARTH_Pylon25', 'pylon35': 'EARTH_Pylon35',
+                 'pylon45': 'EARTH_Pylon45'}     # (17/12/2026) power.ini
+CONCRETE_POLE = 'EARTH_ConcretePole'    # (17/12/2026) power.ini: the street lamps outside the big cities
+# (17/12/2026) THE WIRES: where they hang on each (metres in the model, the line along its X; powerart.ATTACH), the earth
+# wire on a pylon's peak; how far a wire sags, of its span; kind 0 a conductor, 1 the earth wire (thinner)
+WIRE_HANG = {'pole': [(-0.27, -1.6, 10.6), (-0.27, 1.6, 10.6)],
+             'concrete': [(0.0, y, 9.7) for y in (-0.75, -0.28, 0.28, 0.75)]}
+WIRE_SAG = {'pole': 0.02, 'concrete': 0.02}
+WIRE_LONGEST_POLES = 60.0       # m: two street poles farther apart (one was left out) get no wire
+# (17/12/2026, the owner: "the cables should go to the houses too, one from the line") a family house by a street of
+# concrete poles: one wire from the nearest pole (so near at most), to its wall facing it, under the eaves
+DROP_REACH = 30.0               # m
+DROP_POLE_Z, DROP_WALL_Z, DROP_SAG = 8.8, 3.6, 0.025
+DROP_HOUSE_M2, DROP_HOUSE_WIDTH = 50.0, 6.5     # smaller or narrower: a garage, a shed
+PWL1 = b'PWL1'
+WIRE_THIN, WIRE_TO_HOUSE = 1, 2     # a wire's kind: thinner (an earth wire, a drop); its far end on a house (its id: the house's)
+
+
+def prop_id(x, y, salt):
+    """The id of the prop _chunk_props puts at world x / y with this salt (add(); the pylons: 13)."""
+    ix, iy = int(round(x)), int(round(y))
+    return (3 << 60) | ((salt & 0xF) << 52) | ((ix & 0x3FFFFFF) << 26) | (iy & 0x3FFFFFF)
 # the width the game draws a road type at (Roads.ini RoadWidth x RoadWidthInTexture), units
 DRAWN_WIDTH = {'TwoLane': 31.5, 'TwoLaneDarkDotted': 31.5, 'Cobblestone': 27.0, 'Sidewalk': 7.2, 'Sidewalk2': 14.4,
                'Sidewalk3': 19.8, 'Sidewalk4': 25.2, 'DirtRoad2': 31.3, 'DirtRoadTracks': 49.4, 'DirtPath1': 9.5,
                'GravelRoad': 31.3, 'TrainTrack': 33.2}
+# (13/12/2026) the asphalt roads are drawn by the width of the street: the same table as the engine's TerrainRoads.cpp
+# kWorldRoads - (game type, from this width, drawn width)
+ROAD_CLASSES = (('TwoLaneDarkDotted', 40.0, 42.0), ('TwoLaneDarkDotted', 36.0, 36.0), ('TwoLaneDarkDotted', 0.0, 32.0),
+                ('TwoLane', 27.0, 29.0), ('TwoLane', 23.0, 26.0), ('TwoLane', 18.0, 21.0), ('TwoLane', 0.0, 17.0))
+
+
+UNDERPASS_DEPTH = 6.0       # m: a street's cutting at the mouth of an underpass under a square
+UNDERPASS_RAMP = 60.0       # m: its ramp out to the level street
+UNDERPASS_LONGEST = 400.0   # m: longer tubes on flat ground are real tunnels, left as they were
+JUNCTION_REACH = 4         # cells round the overlap of two streets where a junction's gaps are paved
+JUNCTION_GAP = 2            # cells: gaps up to about twice this are closed
+
+
+def _grow(m, n):
+    """A boolean mask grown by n cells (a square)."""
+    out = m.copy()
+    for _ in range(n):
+        g = out.copy()
+        g[1:] |= out[:-1]; g[:-1] |= out[1:]; g[:, 1:] |= out[:, :-1]; g[:, :-1] |= out[:, 1:]
+        out = g
+    return out
+
+
+def _shrink(m, n):
+    return ~_grow(~m, n)
+
+
+def _off_line(pts, line):
+    """The distance of each point from a polyline."""
+    a, d = line[:-1], np.diff(line, axis=0)
+    dd = np.maximum(np.sum(d * d, axis=1), 1e-9)
+    t = np.clip(np.einsum('pkj,kj->pk', pts[:, None, :] - a[None], d) / dd, 0.0, 1.0)
+    q = a[None] + t[..., None] * d[None]
+    return np.sqrt(np.min(np.sum((pts[:, None, :] - q) ** 2, axis=2), axis=1))
+
+
+def drawn_width(r):
+    for rtype, least, drawn in ROAD_CLASSES:
+        if r.rtype == rtype and r.width >= least:
+            return drawn
+    return max(r.width, DRAWN_WIDTH.get(r.rtype, r.width))
+
+
 # streets that get pavements in town, and the town for that
 SIDEWALK_STREETS = {'primary', 'secondary', 'tertiary', 'unclassified', 'residential', 'street_marked',
                     'street_unmarked', 'street_concrete', 'street_cobble'}
@@ -593,6 +664,7 @@ class ChunkGenerator:
         self.opt = dict(tree_spacing=34.0, trees=True, buildings=True, smooth=1)
         self.opt.update(options or {})
         self.demz = dem.zoom_for(grid.lat0, grid.mpc)
+        self.corridors = corridors.Corridors(self)   # (13/12/2026) the bridges, each whole
         self.style = gconst.region_style(grid.lat0, grid.lon0)
         st = gconst.STYLES[self.style]
         self.style_models = {cls: [m for m in names if models.has(m)] for cls, names in st.items()}
@@ -749,6 +821,7 @@ class _Region:
         self.E0 = geo.blur(E, int(gen.opt['smooth'])) if gen.opt['smooth'] else E      # the ground as it is
         self.Esm = geo.blur(E, 3)                                                      # what yards level to
         self.Eroad = geo.blur(self.Esm, 4)                     # what roads level to: smoother, no waves along them
+        self.Emain = geo.blur(self.Eroad, 24)
         self.H = self.E0.copy()                                                        # metres
         self.data = gen.data.gather(self.x0, self.y0, self.x1, self.y1)
         self.complete = self.data.complete
@@ -794,6 +867,7 @@ class _Region:
             self.mouths = portals.resolve(self.data, terrain, self.grid.upm)
         self._dry_roads()
         self._sidewalks()
+        self._tuck_links()
         self._roads()
         self._landmark_pads()                            # (a path through a castle's yard does not bend its floor)
         self._water()
@@ -935,7 +1009,7 @@ class _Region:
             num = geo.box_mean(E * A, r)
             E = np.where(den > 1e-6, num / np.maximum(den, 1e-6), self.E0)
         w = np.clip(geo.blur(A, 2) * 1.6, 0.0, 1.0)
-        for arr in (self.H, self.Esm, self.Eroad):
+        for arr in (self.H, self.Esm, self.Eroad, self.Emain):
             arr += (E - arr) * w
 
     def _fill_world(self, arr, pts, value):
@@ -1814,7 +1888,7 @@ class _Region:
             if r.kind in ('footway', 'path_paved', 'pedestrian', 'path'):
                 df.line(pts, fill=1, width=max(1, int(round(2 * 10.0 * upm / CELL_UNITS))))
             elif not r.bridge:
-                w = max(r.width, DRAWN_WIDTH.get(r.rtype, r.width))      # (its own pavement lies past this)
+                w = drawn_width(r)      # (its own pavement lies past this)
                 dr.line(pts, fill=1, width=max(1, int(round(w / CELL_UNITS))))
         blocked = np.asarray(img_r, bool) | np.asarray(img_f, bool) | (self.pad_w > 0.5)
         made = []
@@ -1824,7 +1898,7 @@ class _Region:
             p = _densify(r.pts, CELL_UNITS)
             if len(p) < 3:
                 continue
-            off = max(r.width, DRAWN_WIDTH.get(r.rtype, r.width)) / 2 + DRAWN_WIDTH['Sidewalk'] / 2 + 2.0
+            off = drawn_width(r) / 2 + DRAWN_WIDTH['Sidewalk'] / 2 + 2.0
             for side in (1, -1):
                 q = _offset_line(p, side * off)
                 ci = np.floor(self.fx(q[:, 0])).astype(np.int64)
@@ -1893,6 +1967,119 @@ class _Region:
             self.data.roads = kept
 
     # ---- roads: a level bed across the road, following the smoothed terrain along it
+    def _underpass_cuts(self):
+        """(17/12/2026) A street that dives under a square (Sucha myto under Hodzovo namestie): the map has it as a short
+        tunnel on flat ground, which had no mouth - the street simply stopped at the square. Now its open approach is
+        cut into the ground (UNDERPASS_DEPTH at the mouth, level again UNDERPASS_RAMP further out) between steep walls,
+        and the mouth gets the concrete portal. Only a look: the tube itself is not drawn and not driven."""
+        upm = self.grid.upm
+        if not self.gen.opt.get('road_profiles'):
+            return
+        mouths = getattr(self, 'mouths', None)
+        if mouths is None:
+            self.mouths = mouths = []
+        ends = [(r.pts[k], r) for r in self.roads if not r.bridge and r.rtype in ('TwoLane', 'TwoLaneDarkDotted')
+                for k in (0, -1)]
+        if not ends:
+            return
+        E = np.array([e for e, _ in ends])
+        open_ids = {id(r) for r in self.roads}
+        for t in getattr(self.data, 'tunnels', ()):
+            if id(t) in open_ids:
+                continue                                    # a street under a flyover, drawn open (portals.py)
+            if t.kind in ('rail', 'rail_side', 'service') or t.width < 5.0 * upm or len(t.pts) < 2:
+                continue
+            seg = np.hypot(*np.diff(t.pts, axis=0).T)
+            L = float(seg.sum()) / upm
+            if not 20.0 <= L <= UNDERPASS_LONGEST:
+                continue
+            z = bilinear(self.E0, self.fx(t.pts[:, 0]), self.fy(t.pts[:, 1]))
+            if float(z.max() - z.min()) > 4.0:
+                continue                                    # under a hill: the portals of portals.py
+            p = _densify(t.pts, 2.0 * upm)
+            for e, inner in ((p[0], p[min(3, len(p) - 1)]), (p[-1], p[max(0, len(p) - 4)])):
+                d = np.hypot(E[:, 0] - e[0], E[:, 1] - e[1])
+                k = int(np.argmin(d))
+                if d[k] > 4.0 * upm:
+                    continue                                # cut at a tile's edge: the other side does it
+                road = ends[k][1]
+                u = e - inner
+                n = math.hypot(*u)
+                if n < 1e-6:
+                    continue
+                u = u / n
+                if not any(math.hypot(x - e[0], y - e[1]) < 8.0 * upm for x, y, *_ in mouths):
+                    mouths.append((float(e[0]), float(e[1]), math.atan2(u[1], u[0]), False, road.rtype))
+                self._trench(e, u, drawn_width(road) / 2)
+
+    def _trench(self, e, u, half):
+        """Lower the ground along the approach from mouth e outwards (direction u): UNDERPASS_DEPTH at the mouth, none
+        UNDERPASS_RAMP out, the road's drawn half width plus a cell wide; the walls are the cells beside it."""
+        upm = self.grid.upm
+        ramp = UNDERPASS_RAMP * upm
+        a = e - u * 3.0 * upm                               # a little into the tube: the wall stands behind the portal
+        b = e + u * ramp
+        ex, ey = self.fx(np.array([a[0], b[0]])), self.fy(np.array([a[1], b[1]]))
+        reach = half / CELL_UNITS + 1.0
+        i0 = max(int(math.floor(min(ex) - reach)), 0); i1 = min(int(math.ceil(max(ex) + reach)) + 1, self.rw)
+        j0 = max(int(math.floor(min(ey) - reach)), 0); j1 = min(int(math.ceil(max(ey) + reach)) + 1, self.rh)
+        if i0 >= i1 or j0 >= j1:
+            return
+        gi, gj = np.meshgrid(np.arange(i0, i1, dtype=np.float64), np.arange(j0, j1, dtype=np.float64))
+        dx, dy = ex[1] - ex[0], ey[1] - ey[0]
+        ln2 = max(dx * dx + dy * dy, 1e-9)
+        t = np.clip(((gi - ex[0]) * dx + (gj - ey[0]) * dy) / ln2, 0.0, 1.0)
+        dist = np.hypot(gi - (ex[0] + t * dx), gj - (ey[0] + t * dy))
+        s = t * (ramp + 3.0 * upm) - 3.0 * upm               # units out from the mouth
+        depth = UNDERPASS_DEPTH * smoothstep(np.clip(1.0 - s / ramp, 0.0, 1.0))
+        inside = dist <= reach
+        sub = self.H[j0:j1, i0:i1]
+        sub[inside] -= depth[inside]
+
+    def _tuck_links(self):
+        """(17/12/2026) The part of a slip road that lies on the road it leaves or joins is not drawn: it ends a little
+        under that road's edge. Seven of them over Hodzovo namestie each drew its own lane over the main roads."""
+        upm = self.grid.upm
+        mains = [r for r in self.data.roads if not r.link and not r.bridge and r.rtype in ('TwoLane', 'TwoLaneDarkDotted')]
+        if not mains:
+            return
+        out, cut = [], 0
+        for r in self.data.roads:
+            if not r.link or r.bridge or r.rtype != 'TwoLane' or len(r.pts) < 2:
+                out.append(r)
+                continue
+            p = _densify(r.pts, 2.0 * upm)
+            inside = np.zeros(len(p), bool)
+            x0, y0, x1, y1 = r.bbox
+            for m in mains:
+                if m.rank < r.rank:
+                    continue                                   # a slip road onto a lesser street stays whole
+                pad = drawn_width(m)
+                if m.bbox[0] > x1 + pad or m.bbox[2] < x0 - pad or m.bbox[1] > y1 + pad or m.bbox[3] < y0 - pad:
+                    continue
+                inside |= _off_line(p, m.pts) < drawn_width(m) / 2 - 1.0 * upm
+            if not inside.any():
+                out.append(r)
+                continue
+            cut += 1
+            keep = ~inside
+            keep[1:] |= ~inside[:-1]                              # one step (2 m) under the main road's edge
+            keep[:-1] |= ~inside[1:]
+            k = 0
+            while k < len(p):
+                if not keep[k]:
+                    k += 1
+                    continue
+                e = k
+                while e < len(p) and keep[e]:
+                    e += 1
+                piece = p[k:e]
+                if len(piece) >= 2 and float(np.hypot(*np.diff(piece, axis=0).T).sum()) >= 6.0 * upm:
+                    out.append(worlddata.Road(r.kind, piece, False, upm, True, r.layer))
+                k = e
+        self.data.roads = out
+        self.links_tucked = cut
+
     def _roads(self):
         rw, rh = self.rw, self.rh
         weight = np.zeros((rh, rw), np.float32)
@@ -1902,6 +2089,7 @@ class _Region:
         t_sum = np.zeros((rh, rw), np.float32)
         w_sum = np.zeros((rh, rw), np.float32)
         surface = np.full((rh, rw), 255, np.uint8)                    # ground class of the road under this cell
+        cover = np.zeros((rh, rw), np.uint8)                          # paved streets drawn over this cell
         self.roads = sorted(self.data.roads, key=lambda r: (-r.rank, r.bbox))
         for r in self.roads:
             if r.bridge:
@@ -1910,7 +2098,7 @@ class _Region:
             # the game draws a road at its Roads.ini width (often wider than the real one): the level bed reaches a
             # full cell past the drawn edge, so the ribbon never drapes over a cell that is half bed, half slope
             # (the "bumps" along a road on a hillside); its own surface is painted under the drawn ribbon
-            drawn = max(r.width, DRAWN_WIDTH.get(r.rtype, r.width)) / 2 / CELL_UNITS
+            drawn = drawn_width(r) / 2 / CELL_UNITS
             half = r.width / 2 / CELL_UNITS
             inner = drawn + 1.0
             paint = drawn + 0.3
@@ -1924,6 +2112,7 @@ class _Region:
             dx, dy = bx - ax, by - ay
             ln2 = np.maximum(dx * dx + dy * dy, 1e-9)
             ground = ROAD_GROUND.get(gconst.ROAD_SURFACE.get(r.rtype, 'dirt'), G_DIRT)
+            paved = r.rtype in ('TwoLane', 'TwoLaneDarkDotted')
             # rows in slabs, so the (segments x rows x cols) arrays stay small
             step = max(1, int(400000 / max(1, len(ax) * (i1 - i0))))
             for ja in range(j0, j1, step):
@@ -1946,9 +2135,10 @@ class _Region:
                     continue
                 qxn = np.take_along_axis(qx, k[None], 0)[0][near]
                 qyn = np.take_along_axis(qy, k[None], 0)[0][near]
-                tg = bilinear(self.Eroad, qxn, qyn)
+                tg = bilinear(self.Emain if r.kind in MAIN_ROADS else self.Eroad, qxn, qyn)
                 g0 = bilinear(self.E0, qxn, qyn)                       # the real ground at the road's middle
-                tg = np.clip(tg, g0 - ROAD_STEP, g0 + ROAD_STEP)
+                most = MAIN_STEP if r.kind in MAIN_ROADS else ROAD_STEP
+                tg = np.clip(tg, g0 - most, g0 + most)
                 # (04/12/2026) the shoulder as wide as the step it takes needs: a level bed across a steep hillside left
                 # a cut or a bank 1-2 cells wide - a dark wall along every path on Petrin
                 rise = np.abs(tg - self.H[ja:jb, i0:i1][near])
@@ -1963,11 +2153,21 @@ class _Region:
                 better = near & (w > sub_w)
                 if not better.any():
                     continue
+                if paved:
+                    cover[ja:jb, i0:i1] += near & (d < paint)
                 sub_w[better] = w[better]
                 surface[ja:jb, i0:i1][better & (d < paint)] = ground
+        # (17/12/2026) a big junction is one paved area: the grass left between its ribbons (slip roads, carriageways
+        # meeting at a skew) is paved where two or more streets overlap nearby
+        asphalt = surface == G_ASPHALT
+        meet = _grow(cover >= 2, JUNCTION_REACH)
+        fill = _shrink(_grow(asphalt, JUNCTION_GAP), JUNCTION_GAP) & meet & (surface == 255)
+        surface[fill] = G_ASPHALT
+        self.junction_paved = int(fill.sum())
         has = w_sum > 1e-6
         target[has] = t_sum[has] / w_sum[has]
         self.H += (target - self.H) * weight
+        self._underpass_cuts()
         self.road_w, self.road_surface = weight, surface
         self.road_core = surface != 255                                # under a drawn ribbon (water stops here)
 
@@ -2196,7 +2396,7 @@ class _Region:
             ends.setdefault(key(r.pts[0]), []).append((k, 0))
             ends.setdefault(key(r.pts[-1]), []).append((k, 1))
         used, runs = set(), []
-        for k0 in range(len(roads)):
+        for k0 in range(0 if profiles else len(roads)):
             if k0 in used:
                 continue
             used.add(k0)
@@ -2229,9 +2429,16 @@ class _Region:
                     q = [tuple(p) for p in q[1:]]
                     pts = (q[::-1] + pts) if front else (pts + q)
             runs.append((np.asarray(pts, float), members))
+        chains, chain_of = [], {}
+        if profiles:
+            # (13/12/2026) every bridge whole, the same from every region (corridors.py)
+            chains, chain_of = self._whole_bridges(roads)
+            runs = [(c.pts, c.members) for c in chains]
 
         if profiles:
+            whole = {id(c.pts): c for c in chains}
             runs = bridges.join_snp(self.grid, runs, landmarks.RECIPES['UFO'])
+            run_chain = [whole.get(id(p)) or corridors.Chain(p, members) for p, members in runs]
 
         # 2. outlines: runs on one straight bridge outline become one deck down its middle
         outlines = []
@@ -2277,9 +2484,11 @@ class _Region:
         for i in range(len(runs)):
             clusters.setdefault(find(i), []).append(i)
         decks = []                                             # (pts, members, width units)
+        bases = []                                             # each deck's run
         for idx in clusters.values():
             cars = [i for i in idx if runs[i][1][0].kind in worlddata.DRIVABLE] if profiles else []
             base = max(cars or idx, key=lambda i: _length(runs[i][0]))
+            bases.append(base)
             line = dense[base]
             members = [m for i in idx for m in runs[i][1]]
             if cars and snp[base]:
@@ -2293,7 +2502,7 @@ class _Region:
                 road = min(members, key=lambda r: r.rank)
                 if road.rtype in ('TwoLane', 'TwoLaneDarkDotted'):
                     # Add only the two edge beams outside the road ribbon.
-                    decks.append((line, members, DRAWN_WIDTH[road.rtype] + 1.04 * upm))
+                    decks.append((line, members, drawn_width(road) + 1.04 * upm))
                     continue
             lo = hi = 0.0
             for i in idx:
@@ -2319,6 +2528,9 @@ class _Region:
 
         # 3. heights
         lowroads = [r for r in self.roads if not r.bridge]
+        if profiles:
+            self._whole_decks([(*q, run_chain[k]) for q, k in zip(decks, bases)], roads, chain_of, lowroads)
+            return
         if flyovers:
             def approach_ground(q):
                 return float(bilinear(self.H, self.fx(q[0]), self.fy(q[1])))
@@ -2452,11 +2664,127 @@ class _Region:
         if flyovers and joins:
             overpasses.connect(self.bridge_specs, joins, upm)
 
+    def _whole_bridges(self, roads):
+        """The chains of the region's bridge ways and of the decks that fork from them, and {id(way): chain}."""
+        corr = self.gen.corridors
+        corr.ok = True
+        found, chain_of = {}, {}
+        ways = list(roads)
+        x, y = self.grid.to_units(*landmarks.RECIPES['UFO']['axis'][0])
+        reach = 400 * self.grid.upm
+        if self.x0 - reach < x < self.x1 + reach and self.y0 - reach < y < self.y1 + reach:
+            # Most SNP: both of its halves, whichever the region sees
+            ways += [r for td in corr._tiles(x - reach, y - reach, x + reach, y + reach) for r in td.roads if r.bridge]
+        for r in ways:
+            c = corr.chain(r)
+            found[c.key] = c
+            chain_of[id(r)] = c
+        return corr.with_forks([found[k] for k in sorted(found)]), chain_of
+
+    def _whole_decks(self, decks, roads, chain_of, lowroads):
+        """The region's part of whole bridges: their decks come from corridors.py, here the ground meets them - a cutting
+        where it stands over the deck, a bank or a cut along the road at the ends, a brook under a road without a deck."""
+        upm, corr = self.grid.upm, self.gen.corridors
+        joins = overpasses.junctions([(p, m, w) for p, m, w, _ in decks], upm)
+        specs, ground_ways = [], set()
+        for pts, members, width, c in decks:
+            spec = corr.deck(c, pts, members, width)
+            if spec is None or spec['length'] < 6.0:           # (the engine drops every span shorter than 6 m)
+                ground_ways.add(c.key)
+                continue
+            if spec['culvert']:
+                ground_ways.add(c.key)
+                self._over_culvert(spec)
+                continue
+            spec = dict(spec, line=pts, z=spec['z'].copy(), support=spec['support'].copy())
+            specs.append(spec)
+        self.complete &= corr.ok
+        for r in roads:
+            c = chain_of.get(id(r))
+            (self.culvert_ways if c is not None and c.key in ground_ways else self.bridge_ways).add(id(r))
+        if joins:
+            overpasses.connect(specs, joins, upm)
+        reach = 300 * upm
+        for spec in specs:
+            xs, ys = spec['pts'].T
+            fi, fj = self.fx(xs), self.fy(ys)
+            img = Image.new('L', (self.rw, self.rh), 0)
+            ImageDraw.Draw(img).line(list(zip((fi + 0.5).tolist(), (fj + 0.5).tolist())), fill=1,
+                                     width=max(1, int(round(spec['width'] / CELL_UNITS))))
+            mask = np.asarray(img, bool)
+            if mask.any():
+                self.deck_mask |= mask
+                self._cut_under(spec, fi, fj)
+            for end, inner in ((0, 1), (-1, -2)):
+                if end in spec['held']:
+                    continue
+                E, back = tuple(map(float, spec['pts'][end])), tuple(map(float, spec['pts'][inner]))
+                if not (self.x0 - reach < E[0] < self.x1 + reach and self.y0 - reach < E[1] < self.y1 + reach):
+                    continue
+                inside = self.x0 <= E[0] <= self.x1 and self.y0 <= E[1] <= self.y1
+                ground = float(bilinear(self.H, self.fx(E[0]), self.fy(E[1]))) if inside else corr.level(*E)
+                rise = float(spec['z'][end]) - ground
+                if abs(rise) > 0.02:
+                    self._embankment(E, back, float(spec['z'][end]), rise, spec['width'], spec['crossings'], lowroads)
+        for spec in specs:                                     # (the bank of a neighbour heaped over a ramp's end)
+            fi, fj = self.fx(spec['pts'][:, 0]), self.fy(spec['pts'][:, 1])
+            for end in (0, -1):
+                if (end not in spec['held'] and 0 <= fi[end] < self.rw - 1 and 0 <= fj[end] < self.rh - 1 and
+                        float(bilinear(self.H, fi[end], fj[end])) > spec['z'][end] + 1.0):
+                    self._cut_under(spec, fi, fj)
+                    break
+            self.bridge_specs += corridors.pieces(spec, upm)
+
+    def _cut_under(self, spec, fi, fj):
+        """The ground under a deck kept below it: the deck goes straight from end to end, a knoll in its way is cut."""
+        upm, w = self.grid.upm, spec['width'] / 2 / CELL_UNITS + 1.0
+        n = len(fi)
+        s = np.minimum(np.arange(n), np.arange(n)[::-1]) * corridors.STEP / upm        # m from the nearer end
+        top = spec['z'] - np.minimum(1.5, 0.1 * s)
+        near = (fi > -8) & (fi < self.rw + 8) & (fj > -8) & (fj < self.rh + 8)
+        if not near.any():
+            return
+        ci, cj = np.clip(np.rint(fi[near]).astype(int), 0, self.rw - 1), np.clip(np.rint(fj[near]).astype(int), 0, self.rh - 1)
+        if (self.H[cj, ci] <= top[near] + .02).all():
+            return
+        fall = 10
+        pad = int(math.ceil(w)) + fall
+        for k in np.flatnonzero(near)[::4]:
+            i, j = int(round(fi[k])), int(round(fj[k]))
+            i0, i1, j0, j1 = max(i - pad, 0), min(i + pad + 1, self.rw), max(j - pad, 0), min(j + pad + 1, self.rh)
+            if i0 >= i1 or j0 >= j1:
+                continue
+            d = np.hypot(np.arange(i0, i1)[None, :] - fi[k], np.arange(j0, j1)[:, None] - fj[k])
+            # its sides rise about 1 : 1.5
+            lim = top[k] + np.maximum(0.0, d - w) * self.grid.mpc / 1.5
+            sub = self.H[j0:j1, i0:i1]
+            np.minimum(sub, np.where(d <= pad, lim, np.inf), out=sub)
+
+    def _over_culvert(self, spec):
+        """A short bridge over a brook or a ditch: in reality a culvert or a slab level with the road - the road goes on
+        over it, on the ground, which is filled in under it."""
+        xs, ys = spec['pts'].T
+        fi, fj = self.fx(xs), self.fy(ys)
+        img = Image.new('L', (self.rw, self.rh), 0)
+        ImageDraw.Draw(img).line(list(zip((fi + 0.5).tolist(), (fj + 0.5).tolist())), fill=1,
+                                 width=max(2, int(round(spec['width'] / CELL_UNITS)) + 2))
+        m = np.asarray(img, bool)
+        near = (fi >= 0) & (fi <= self.rw - 1) & (fj >= 0) & (fj <= self.rh - 1)
+        if not m.any() or not near.any():
+            return
+        za, zb = (float(bilinear(self.H, fi[k], fj[k])) if near[k] else float(spec['ends'][k]) for k in (0, -1))
+        z = np.linspace(za, zb, len(xs))
+        fill = np.full((self.rh, self.rw), -1e9)
+        fill[np.rint(fj[near]).astype(int), np.rint(fi[near]).astype(int)] = z[near]
+        fill = np.maximum.reduce([np.roll(np.roll(fill, dj, 0), di, 1) for dj in (-2, -1, 0, 1, 2) for di in (-2, -1, 0, 1, 2)])
+        self.H[m] = np.maximum(self.H[m], fill[m])
+        self.stream_cut[m] = True
+
     def _embankment(self, E, back, deck_z, rise, width, crossings, lowroads):
         """Raise the road leading away from a bridge end E (the deck is at deck_z, `rise` m above the ground) on an
         embankment falling at RAMP_GRADE; its sides fall to the ground over RAMP_FALL units."""
         upm = self.grid.upm
-        reach = rise * upm / self.RAMP_GRADE                           # units of road to come down
+        reach = max(abs(rise) * upm / self.RAMP_GRADE, 4 * CELL_UNITS if rise < 1.0 else 0.0)     # units of road to come down
         # the road(s) continuing from E, straightest first
         d0 = (E[0] - back[0], E[1] - back[1])
         n0 = math.hypot(*d0) or 1.0
@@ -2495,7 +2823,7 @@ class _Region:
             chain.append((E[0] + prev_dir[0] * reach, E[1] + prev_dir[1] * reach))
         chain = np.asarray(chain, float)
         hw = width / 2.0 + 6.0
-        fall = max(self.RAMP_FALL, rise * upm * 1.8)                  # sides about 1 : 1.8, grassed
+        fall = max(self.RAMP_FALL, abs(rise) * upm * 1.8)                  # sides about 1 : 1.8, grassed
         i0 = max(int(math.floor(self.fx(chain[:, 0].min() - hw - fall))) - 1, 0)
         i1 = min(int(math.ceil(self.fx(chain[:, 0].max() + hw + fall))) + 2, self.rw)
         j0 = max(int(math.floor(self.fy(chain[:, 1].min() - hw - fall))) - 1, 0)
@@ -2527,6 +2855,10 @@ class _Region:
         T = deck_z - self.RAMP_GRADE * sc / upm
         wc = np.clip(1.0 - np.maximum(0.0, dmin - hw) / fall, 0.0, 1.0) * front
         sub = self.H[j0:j1, i0:i1]
+        if rise < 1.0 and self.gen.opt.get('road_profiles'):
+            # (13/12/2026) the road already lies nearly right, or too high: moved by what is missing, less along it
+            sub += rise * np.clip(1.0 - sc / reach, 0.0, 1.0) * wc * ~(self.water_mask[j0:j1, i0:i1] | self.stream_mask[j0:j1, i0:i1])
+            return
         lift = np.maximum(0.0, T - sub) * wc
         # the road the bridge crosses keeps its level in a corridor near the crossing
         for X, r in crossings:
@@ -2541,7 +2873,11 @@ class _Region:
                     continue
                 t = np.clip(((gx - a[0]) * dx + (gy - a[1]) * dy) / l2, 0, 1)
                 dr = np.minimum(dr, np.hypot(gx - (a[0] + t * dx), gy - (a[1] + t * dy)))
-            keep = np.clip((dr - (r.width / 2.0 + 10.0)) / 20.0, 0.0, 1.0)
+            if self.gen.opt.get('road_profiles'):
+                # (13/12/2026) an abutment stands up to the road: a bank kept far from it left the deck's end in the air
+                keep = np.clip((dr - (r.width / 2.0 + 2.0)) / 8.0, 0.0, 1.0)
+            else:
+                keep = np.clip((dr - (r.width / 2.0 + 10.0)) / 20.0, 0.0, 1.0)
             lift = np.where(near, lift * keep, lift)
         lift[self.water_mask[j0:j1, i0:i1] | self.stream_mask[j0:j1, i0:i1]] = 0.0
         sub += lift
@@ -3197,11 +3533,75 @@ class _Region:
         for z, flags, pts in water:
             out.append(struct.pack('<fB3xI', z, flags, len(pts)))
             out.append(np.asarray(pts, '<f4').tobytes())
+        wires = self._chunk_wires(ox, oy, n) if gen.opt.get('wires') else []
         # Optional sections, in wire order.
         out.append(houses.section(self, self.__dict__.get('_plain_houses', {}).get((ox, oy), []), ox, oy))
         if links is not None:
             out.append(bridges.section(self, ox, oy, links))
+        if wires:                       # (17/12/2026) the power lines' wires: found from the end (its size, then PWL1)
+            body = PWL1 + struct.pack('<I', len(wires)) + b''.join(struct.pack('<7fB3xQQ', *w) for w in wires)
+            out.append(body + struct.pack('<I', len(body)) + PWL1)
         return b''.join(out)
+
+    def _power_ok(self, x, y):
+        """May a pylon or a pole of a line from OpenStreetMap stand at world x / y (as _chunk_props puts them)?"""
+        ci, cj = int(math.floor(float(self.fx(x)))), int(math.floor(float(self.fy(y))))
+        return 0 <= ci < self.rw and 0 <= cj < self.rh and not self.wet[cj, ci] and not self.deck_mask[cj, ci] and \
+            self.pad_w[cj, ci] <= 0.6
+
+    def _town(self):
+        town = None
+        for ctx in ('res', 'shop', 'civic'):
+            m = self.context.get(ctx)
+            if m is not None:
+                town = m if town is None else (town | m)
+        return town
+
+    def _chunk_wires(self, ox, oy, n):
+        """(17/12/2026) The wires of the spans whose middle lies in this chunk: from the insulators of one pylon (or pole) to
+        the same ones of the next, sagging. -> [(x0, y0, z0, x1, y1, z1, sag, kind, id0, id1)], x / y from the chunk's
+        corner; id0 / id1: the objects it hangs on (a prop's id; with WIRE_TO_HOUSE id1 is a house's, its objects' >> 8)."""
+        upm, size = self.grid.upm, n * CELL_UNITS
+        out = []
+
+        def hang(x0, y0, a0, x1, y1, a1, points, sag, earth, salt):
+            id0, id1 = prop_id(x0, y0, salt), prop_id(x1, y1, salt)
+            z0 = float(self._z_at(np.array([x0]), np.array([y0]))[0])
+            z1 = float(self._z_at(np.array([x1]), np.array([y1]))[0])
+            c0, s0, c1, s1 = math.cos(a0), math.sin(a0), math.cos(a1), math.sin(a1)
+            span = math.hypot(x1 - x0, y1 - y0)
+            for k, (px, py, pz) in enumerate(points):
+                out.append((x0 + (px * c0 - py * s0) * upm - ox, y0 + (px * s0 + py * c0) * upm - oy, z0 + pz * upm,
+                            x1 + (px * c1 - py * s1) * upm - ox, y1 + (px * s1 + py * c1) * upm - oy, z1 + pz * upm,
+                            sag * span, WIRE_THIN if earth and k == len(points) - 1 else 0, id0, id1))
+        for sp in getattr(self.data, 'spans', ()):
+            mx, my = (sp.x0 + sp.x1) / 2, (sp.y0 + sp.y1) / 2
+            if not (ox <= mx < ox + size and oy <= my < oy + size):
+                continue
+            if not (self._power_ok(sp.x0, sp.y0) and self._power_ok(sp.x1, sp.y1)):
+                continue
+            if sp.kind == 'pole':
+                hang(sp.x0, sp.y0, sp.a0, sp.x1, sp.y1, sp.a1, WIRE_HANG['pole'], WIRE_SAG['pole'], False, 13)
+            else:
+                h = int(sp.kind[5:])
+                hang(sp.x0, sp.y0, sp.a0, sp.x1, sp.y1, sp.a1, powerart.ATTACH[h] + [(0.0, 0.0, float(h))], 0.03, True, 13)
+        for x0, y0, z0, x1, y1, z1, sag, house in self._house_drops():
+            if ox <= (x0 + x1) / 2 < ox + size and oy <= (y0 + y1) / 2 < oy + size:
+                out.append((x0 - ox, y0 - oy, z0, x1 - ox, y1 - oy, z1, sag, WIRE_THIN | WIRE_TO_HOUSE,
+                            prop_id(x0, y0, 11), house))
+        town = self._town()
+        if town is not None and self.gen.props.get('lamps'):
+            longest = WIRE_LONGEST_POLES * upm
+            for r, run in self._street_poles(town):
+                if not run['village']:
+                    continue
+                at = run['at']
+                for (x0, y0, a0), (x1, y1, a1) in zip(at, at[1:]):
+                    mx, my = (x0 + x1) / 2, (y0 + y1) / 2
+                    if not (ox <= mx < ox + size and oy <= my < oy + size) or math.hypot(x1 - x0, y1 - y0) > longest:
+                        continue
+                    hang(x0, y0, a0, x1, y1, a1, WIRE_HANG['concrete'], WIRE_SAG['concrete'], False, 11)
+        return out
 
     def _z_at(self, x, y):
         """World z of the finished ground at world x / y (arrays)."""
@@ -3743,6 +4143,116 @@ class _Region:
         ci, cj = int(math.floor(float(self.fx(x)))), int(math.floor(float(self.fy(y))))
         return m is not None and 0 <= ci < self.rw and 0 <= cj < self.rh and bool(m[cj, ci])
 
+    def _house_drops(self):
+        """(17/12/2026) The service drops of the region (once): [(x0, y0, z0, x1, y1, z1, sag, house)] world units, from a concrete
+        street pole to the nearest wall of each family house whose wall is DROP_REACH from it at most."""
+        got = self.__dict__.get('_house_drops_got')
+        if got is not None:
+            return got
+        got = []
+        self._house_drops_got = got
+        town = self._town()
+        if town is None or not self.gen.props.get('lamps') or not self.gen.opt.get('wires'):
+            return got
+        upm = self.grid.upm
+        poles = [(x, y) for r, run in self._street_poles(town) if run['village'] for x, y, _ in run['at']]
+        if not poles:
+            return got
+        P = np.array(poles)
+        reach = DROP_REACH * upm
+        for b, (cx, cy, L, W, th) in self.brects:
+            if b.cx < P[:, 0].min() - reach - L or b.cx > P[:, 0].max() + reach + L or \
+                    b.cy < P[:, 1].min() - reach - L or b.cy > P[:, 1].max() + reach + L:
+                continue
+            bj, bi = int(round(float(self.fy(b.cy)))), int(round(float(self.fx(b.cx))))
+            if not (0 <= bi < self.rw and 0 <= bj < self.rh) or self.water_mask[bj, bi] or \
+                    (getattr(self, 'deck_mask', None) is not None and self.deck_mask[bj, bi]):
+                continue
+            # (the owner: "there are garages there") not a garage, nor a row of them: big enough, not narrow and long
+            if b.area < DROP_HOUSE_M2 * upm ** 2 or W < DROP_HOUSE_WIDTH * upm or L > 3.0 * W or \
+                    self._classify(b, L, W) != 'house':
+                continue
+            # the poles' places in the house's own frame: the nearest point of its rectangle to each
+            c, sn = math.cos(th), math.sin(th)
+            dx, dy = P[:, 0] - cx, P[:, 1] - cy
+            u, v = dx * c + dy * sn, -dx * sn + dy * c
+            cu, cv = np.clip(u, -L / 2, L / 2), np.clip(v, -W / 2, W / 2)
+            dist = np.hypot(u - cu, v - cv)
+            k = int(np.argmin(dist))
+            if not (1.0 * upm < dist[k] <= reach):
+                continue
+            # (on the wall: a hair out of it, toward the pole)
+            ou, ov = (u[k] - cu[k]) / dist[k], (v[k] - cv[k]) / dist[k]
+            wu, wv = cu[k] + ou * 0.3 * upm, cv[k] + ov * 0.3 * upm
+            wx, wy = cx + wu * c - wv * sn, cy + wu * sn + wv * c
+            px, py = float(P[k, 0]), float(P[k, 1])
+            zp = float(self._z_at(np.array([px]), np.array([py]))[0]) + DROP_POLE_Z * upm
+            zw = float(self._z_at(np.array([wx]), np.array([wy]))[0]) + DROP_WALL_Z * upm
+            lat, lon = self.grid.from_units(b.cx, b.cy)     # (its id as _chunk_buildings gives it: its objects' >> 8)
+            house = (((int(round(float(lat) * 1e5)) & 0xFFFFFFF) << 28) | (int(round(float(lon) * 1e5)) & 0xFFFFFFF)) & 0xFFFFFFFFFFFFFF
+            got.append((px, py, zp, float(wx), float(wy), zw, DROP_SAG * float(np.hypot(wx - px, wy - py)), house))
+        return got
+
+    def _street_poles(self, town):
+        """The street lamps of the region (once): [(road, {'village', 'hash', 'at': [(x, y, angle)]})], every 35 m along the
+        town streets; outside the big cities (village) the concrete poles of the street's line, on one side, in order along
+        it - _chunk_wires hangs the line from one to the next."""
+        got = self.__dict__.get('_street_poles_got')
+        if got is not None:
+            return got
+        got = []
+        upm = self.grid.upm
+        for r in self.roads:
+            if r.kind not in LAMP_ROADS or r.bridge:
+                continue
+            p = r.pts
+            s_cum = np.concatenate([[0.0], np.cumsum(np.hypot(*np.diff(p, axis=0).T))])
+            total = float(s_cum[-1])
+            if total < 100.0:
+                continue
+            hr = hash2(int(round(float(p[0, 0]))) // 8, int(round(float(p[0, 1]))) // 8, 46)
+            mx, my = _at(p, s_cum, total / 2)[0]
+            village = not self.gen.data.is_urban(float(mx), float(my)) and self.gen.opt.get('power', True)
+            step = 35.0 * upm
+            at = []
+            for k in range(int((total - 60.0) // step) + 1):
+                (x0, y0), d = _at(p, s_cum, 30.0 + k * step)
+                side = (1 if hr & 1 else -1) if village else (1 if (k + hr) & 1 else -1)
+                # behind the pavement (its ribbon ends ~7 units past the carriageway's drawn edge)
+                off = drawn_width(r) / 2 + DRAWN_WIDTH['Sidewalk'] + 4.0
+                x, y = x0 - d[1] * off * side, y0 + d[0] * off * side
+                ci, cj = int(self.fx(x)), int(self.fy(y))
+                if not (0 <= ci < self.rw and 0 <= cj < self.rh) or not town[cj, ci]:
+                    continue
+                # (the pole: its line along the street, model X; its lamp, model -Y, over the road)
+                ang = math.atan2(d[1], d[0]) + (0.0 if side > 0 else math.pi) if village else \
+                    math.atan2(-d[0] * side, d[1] * side)
+                at.append((float(x), float(y), ang))
+            if at:
+                got.append((r, {'village': village, 'hash': hr, 'at': at}))
+        # one where there is room for it: not on another (two streets' at a corner), nor by a line's pole or pylon, nor
+        # where no prop may stand - each chunk then puts just these, and the wires hang on just these
+        gap = 30.0
+        near = {}
+        for pl in getattr(self.data, 'power', ()) if self.gen.opt.get('power', True) else ():
+            near.setdefault((int(pl.x // gap), int(pl.y // gap)), []).append((pl.x, pl.y))
+        kept = []
+        for r, run in got:
+            at = []
+            for x, y, ang in run['at']:
+                kx, ky = int(x // gap), int(y // gap)
+                if any((px - x) ** 2 + (py - y) ** 2 < gap * gap for i in (-1, 0, 1) for j in (-1, 0, 1)
+                       for px, py in near.get((kx + i, ky + j), ())):
+                    continue
+                if not self._prop_free(x, y, True):
+                    continue
+                near.setdefault((kx, ky), []).append((x, y))
+                at.append((x, y, ang))
+            if at:
+                kept.append((r, dict(run, at=at)))
+        self._street_poles_got = kept
+        return kept
+
     def _chunk_props(self, ox, oy, n, sid):
         gen, upm = self.gen, self.grid.upm
         P = gen.props
@@ -3771,9 +4281,39 @@ class _Region:
             ix, iy = int(round(x)), int(round(y))
             h = hash2(ix, iy, 40 + salt)
             z = float(self._z_at(np.array([x]), np.array([y]))[0])
-            oid = (3 << 60) | ((salt & 0xF) << 52) | ((ix & 0x3FFFFFF) << 26) | (iy & 0x3FFFFFF)
+            oid = prop_id(x, y, salt)
             out.append((sid(names[h % len(names)]), KIND_PROP, 0, x - ox, y - oy, z, ang % math.tau, 1.0, oid))
             return True
+
+        # (17/12/2026) POWER LINES: at every corner of an overhead line a wooden pole or a steel pylon (power.ini), turned
+        # along its line, where it really stands - on a slope or a verge too; not in water, on a bridge or in a house.
+        # First, so that nothing else is put where one stands
+        for pl in getattr(self.data, 'power', ()) if self.gen.opt.get('power', True) else ():   # (DEV: off)
+            x, y = pl.x, pl.y
+            if not (ox <= x < ox + size and oy <= y < oy + size):
+                continue
+            ci, cj = int(math.floor(float(self.fx(x)))), int(math.floor(float(self.fy(y))))
+            if not (0 <= ci < self.rw and 0 <= cj < self.rh) or self.wet[cj, ci] or self.deck_mask[cj, ci] or \
+                    self.pad_w[cj, ci] > 0.6:
+                continue
+            z = float(self._z_at(np.array([x]), np.array([y]))[0])
+            oid = prop_id(x, y, 13)
+            name = POWER_OBJECTS[pl.kind]
+            out.append((sid(name), KIND_PROP, 0, x - ox, y - oy, z, pl.angle % math.tau, 1.0, oid))
+            taken.setdefault((int(x // 16), int(y // 16)), []).append((x, y))
+        # street lamps: town streets, one every 35 m, sides taking turns, one model along a street
+        # (17/12/2026, the owner: "on our street there are those concrete poles") outside the big cities the lamp hangs
+        # on the concrete pole of the street's low-voltage line, along one side of the street. Next after the pylons, and
+        # where _street_poles has room for them already: the wires hang on just these (_chunk_wires)
+        town = self._town()
+        if town is not None and P['lamps']:
+            for r, run in self._street_poles(town):
+                if not (r.bbox[0] <= ox + size + 40 and r.bbox[2] >= ox - 40 and r.bbox[1] <= oy + size + 40 and
+                        r.bbox[3] >= oy - 40):
+                    continue
+                names = [CONCRETE_POLE] if run['village'] else [P['lamps'][run['hash'] % len(P['lamps'])]]
+                for x, y, ang in run['at']:
+                    add(names, x, y, ang, 11, gap=0.0, road_ok=True)
 
         def frame(a):
             """An area's own axes: (cx, cy, L, W, angle) of its outline's smallest rectangle, the angle in 5 degrees."""
@@ -3862,33 +4402,6 @@ class _Region:
             m = self.context.get(ctx)
             if m is not None:
                 town = m if town is None else (town | m)
-        # street lamps: town streets, one every 35 m, sides taking turns, one model along a street
-        if town is not None and P['lamps']:
-            for r in self.roads:
-                if r.kind not in LAMP_ROADS or r.bridge:
-                    continue
-                if not (r.bbox[0] <= ox + size + 40 and r.bbox[2] >= ox - 40 and r.bbox[1] <= oy + size + 40 and
-                        r.bbox[3] >= oy - 40):
-                    continue
-                p = r.pts
-                s_cum = np.concatenate([[0.0], np.cumsum(np.hypot(*np.diff(p, axis=0).T))])
-                total = float(s_cum[-1])
-                if total < 100.0:
-                    continue
-                hr = hash2(int(round(float(p[0, 0]))) // 8, int(round(float(p[0, 1]))) // 8, 46)
-                names = [P['lamps'][hr % len(P['lamps'])]]
-                step = 35.0 * upm
-                for k in range(int((total - 60.0) // step) + 1):
-                    (x0, y0), d = _at(p, s_cum, 30.0 + k * step)
-                    side = 1 if (k + hr) & 1 else -1
-                    # behind the pavement (its ribbon ends ~7 units past the carriageway's drawn edge)
-                    off = max(r.width, DRAWN_WIDTH.get(r.rtype, r.width)) / 2 + DRAWN_WIDTH['Sidewalk'] + 4.0
-                    x, y = x0 - d[1] * off * side, y0 + d[0] * off * side
-                    ci, cj = int(self.fx(x)), int(self.fy(y))
-                    if not (0 <= ci < self.rw and 0 <= cj < self.rh) or not town[cj, ci]:
-                        continue
-                    add(names, float(x), float(y), math.atan2(-d[0] * side, d[1] * side), 11, gap=30.0,
-                        road_ok=True)
         # at the kerb: town streets, a car every so often on either side, along the street
         if town is not None and P['cars']:
             for r in self.roads:
@@ -3916,7 +4429,7 @@ class _Region:
                         continue
                     side = 1 if (h >> 9) & 1 else -1
                     # at the kerb: on the carriageway's edge (the game draws it this wide), off the pavement
-                    off = max(r.width, DRAWN_WIDTH.get(r.rtype, r.width)) / 2 - 4.5
+                    off = drawn_width(r) / 2 - 4.5
                     x, y = mx - uy * off * side, my + ux * off * side
                     ci, cj = int(self.fx(x)), int(self.fy(y))
                     if not (0 <= ci < self.rw and 0 <= cj < self.rh) or not town[cj, ci]:
@@ -4119,7 +4632,17 @@ def parse(payload):
         z, wflags, npts = struct.unpack_from('<fB3xI', payload, p); p += 12
         pts = np.frombuffer(payload, '<f4', npts * 2, p).reshape(npts, 2); p += 8 * npts
         water.append(dict(z=z, flags=wflags, pts=pts))
+    wires = []
+    if len(payload) >= 16 and payload[-4:] == PWL1:          # (17/12/2026) the wires, found from the end
+        size = struct.unpack_from('<I', payload, len(payload) - 8)[0]
+        start = len(payload) - 8 - size
+        if payload[start:start + 4] == PWL1:
+            count = struct.unpack_from('<I', payload, start + 4)[0]
+            for k in range(count):
+                *v, kind, id0, id1 = struct.unpack_from('<7fB3xQQ', payload, start + 8 + 48 * k)
+                wires.append(dict(a=tuple(v[:3]), b=tuple(v[3:6]), sag=v[6], kind=kind, ids=(id0, id1)))
+            payload = payload[:start]
     bodies, p = houses.parse_section(payload, p)
     decks, p = bridges.parse(payload, p, roads)
     return dict(version=version, flags=flags, cx=cx, cy=cy, n=n, strings=strings, heights=heights, ground=ground,
-                roads=roads, objects=objects, water=water, houses=bodies, bridges=decks, size=p)
+                roads=roads, objects=objects, water=water, houses=bodies, bridges=decks, wires=wires, size=p)

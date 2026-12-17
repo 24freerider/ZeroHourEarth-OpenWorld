@@ -211,3 +211,64 @@ V hre, **po súhlase majiteľa**: premenná `ZHE_LOOKBRIDGE=1` začne nad najbli
    uviesť majiteľovi názov, zdroj, veľkosť a licenciu a vyžiadať súhlas podľa bodu 1. Potom model stiahnuť,
    optimalizovať pre podporované platformy a zaradiť do hry. Zosúladiť mierku, orientáciu, výšku vozovky a prejazdnú
    vrstvu. Pri SNP zabrániť dvojitému vykresleniu pylóna, lán a UFO. Overiť prejazd v oboch smeroch aj po posune mapy.
+
+## 11. Príčina schodov a plán opravy (13. 12. 2026, kroky A a B hotové, C až E čakajú)
+
+Majiteľ poslal snímky diaľnice pri Kriváni: úseky viaduktu na seba výškovo nenadväzujú, konce visia vo vzduchu, časť viaduktu je pôvodný
+kamenný most. Všetko má jednu príčinu, zistenú čítaním kódu (v hre ani na dátach Kriváňa ešte nemeranú):
+
+- `_Region` vidí okolo kúska sveta len `MARGIN` = 72 buniek (180 m). `_bridges()` si z ciest, ktoré doň zasahujú, poskladá most a konce
+  položí na zem (`za`, `zb`). Dlhší viadukt má preto v každom regióne iné konce, a teda iné výšky. Body mimo regiónu navyše čítajú výšku
+  z jeho okraja (`ci`, `cj` sú orezané).
+- `bridges.describe` ráta ID aj vlastníka z koncov mosta. Susedné regióny tak dajú tomu istému mostu iné ID, odkaz nenájde telo a engine
+  nakreslí náhradný kamenný most. To isté sa stane, keď je stredný diel dlhého mosta mimo okna.
+- Mostovka sleduje terén (`need = ground + 1`), preto sa vlní cez každý hrb. `need` je zastropované na 25 m nad zemou.
+- Reťaz sa trhá aj tam, kde sa mení `layer`.
+- Vrstva pre jednotky vzniká z tých istých výšok a má strop 12 úsekov, čo je pravdepodobne príčina prepadnutia.
+
+**Ako to rieši BeamNG.Earth** (github.com/TecnaGamer/BeamNG.Earth, MIT, `server/structures.py`, `server/roadsys.py`): celá reťaz nadväzujúcich mostov
+sa vypočíta raz, má jedného vlastníka a výsledok si berú všetky dlaždice. Opory sú pripnuté k príjazdovej ceste, svetlé výšky sú podmienky,
+dvojica smerov dostane na koncoch spoločnú výšku. Preberáme postup, nie kód (je v Ruste a viazaný na ich dáta). Ak by sa prevzal kód,
+treba uviesť licenciu MIT a autora.
+
+### Kroky (po každom sa dá hrať)
+- **A. Jedna výška pre celý most.** Nový `worldserver/corridors.py`: zo surových dlaždíc poskladá celú reťaz mostných úsekov cez hranice regiónov
+  aj dlaždíc, aj cez zmenu `layer`, a k nej 300 m príjazdu na oboch stranách. Výšky berie z DEM, nie z regiónu. Profil: opory na zemi, medzi nimi
+  čo najrovnejšia čiara, svetlé výšky ako dolná hranica, sklon najviac 5 % (diaľnica) a 8 % (rampa), plynulé zaoblenie. Paralelné smery spolu.
+  Výsledok drží vyrovnávacia pamäť podľa ID reťaze. `_bridges()` z neho len číta.
+- **B. Telo po častiach.** Dlhý most sa rozdelí v pilieroch na diely asi 300 m s vlastným ID a vlastníkom podľa celej reťaze. Žiadny náhradný
+  kamenný most pri diaľnici, a žiadny voľný koniec.
+- **C. Cesty na zemi.** Diaľnica a hlavné cesty dostanú vlastný vyhladený profil (zárez a násyp) namiesto kopírovania terénu.
+- **D. Križovatky.** Cesty v spoločnom bode majú jednu výšku, rampa sa pripája postupne. Mimoúrovňové kríženie sa nespája. Povrchy sa
+  v uzle prestanú navzájom prekresľovať.
+- **E. Prejazdnosť.** Za sebou idúce rovné úseky použiť ako jednu vrstvu. Zmerať, koľko z 12 vrstiev potom chýba.
+
+### Stav A a B (GEN 76, len server, engine sa nemenil; viadukt pri Kriváni videný v hre, `logs/most1`)
+- `corridors.py`: reťaz, výška a rozvetvenia z dlaždíc a DEM. `chunkgen._whole_bridges` a `_whole_decks` z nich čítajú, zem sa prispôsobí mostu
+  (`_cut_under`, `_embankment`). Platí len s `road_profiles` (protokol 22), starší protokol a skirmish idú pôvodnou cestou.
+- Telo ide do každého kúska sveta, ktorého sa dotýka (`bridges.section`, `shared`), dlhé telá sa režú v pilieroch asi po 480 m.
+- Viadukt pri Kriváni (4356 m): schod medzi kusmi 0, predtým 11 úsekov bez tela, teraz 0. Bratislava a križovatka pri Kriváni: schod 0 (predtým do 2,8 m).
+- **Kamenné mosty:** most s dlažbou (`street_cobble`), ktorý nejde ponad koľaj, sa posiela bez tela ako `EuropeanBridge`, hra postaví svoj kamenný.
+  Sedí na Heidelberg, Regensburg, Würzburg a Karlov most.
+- Ostáva: prvé vyrobenie kúska s dlhým mostom trvá až 5 s (namerané na železnici v Bratislave). Pár koncov mosta je inak vysoko než zem
+  (rampy a lávka pri Moste SNP do 7 m, diaľnica na Bajkalskej 5 m): patrí ku kroku D.
+
+### Stav C a D (GEN 77 a engine, 13. 12. 2026; zostavené a pripravené v `game\`, v hre zatiaľ nevidené)
+- **Príčina pretínania:** pôvodná hra dáva cestu, ktorá na inej končí, navrch (`W3DRoadBuffer::adjustStacking`). Pri streamovanom svete má teraz
+  každý druh cesty pevné poradie (`TerrainRoadCollection::worldRoadStacking`, nastavuje `finishStreamRoads`): hlavná navrchu, vedľajšia sa pod ňu zasunie.
+- **Šírky:** všetok asfalt sa kreslil 7,9 m široký. Engine má triedy ciest `kWorldRoads` (TerrainRoads.cpp) podľa šírky z mapy, tú istú tabuľku má server
+  (`chunkgen.ROAD_CLASSES`, `drawn_width`). Meniť vždy obe naraz.
+- Dve cesty rovnakej triedy spája pôvodná hra (dlaždice T, Y, X). Keď sa uhol nehodí, ďalej sa len prekryjú.
+- **Výšky na zemi:** cesty prvej až tretej triedy idú po silnejšie vyhladenom teréne (`Emain`). Diaľniciam to nepomohlo, ostali po starom.
+- Rampa sa pripojí k mostu aj vtedy, keď spoločný bod v dlaždici chýba (`corridors._off_line`). Pri Moste SNP ostal rozdiel asi 0,7 m.
+- Cesta, ktorá končí naprázdno (Bratislava), chýba už v mapových dlaždiciach, napríklad rozostavaný úsek.
+
+### Kontrola bez hry
+Profil skutočnej diaľnice pri Kriváni ako obrázok zboku pred a po. Test: ten istý most zo všetkých regiónov má rovnaké ID a výšky na 1 cm,
+medzi dielmi je schod 0, sklon v limite, svetlá výška dodržaná. Potom `test_bridges.py` a až nakoniec hra so súhlasom.
+
+### Obmedzenia
+- Prvé otvorenie miesta s dlhým mostom bude trvať dlhšie (viac dlaždíc a výšok). Reťaz má strop 12 km. Na FPS to nemá vplyv, počíta server.
+- `GEN_VERSION` sa zvýši, všetky miesta sa vyrobia nanovo.
+- Strop 12 prejazdných úsekov ostáva. Zvýšenie je zásah do hľadania ciest a pamäte, treba ho schváliť osobitne.
+- Výšky vozovky OSM nemá, profil je odhad. Zárezy a násypy zmenia terén v okolí diaľnice.

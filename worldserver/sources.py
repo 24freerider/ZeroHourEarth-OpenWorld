@@ -514,8 +514,12 @@ class OsmExtras:
                  'way["building"~"^(hangar|terminal)$"]({s},{w},{n},{e});'
                  'way["landuse"="military"]({s},{w},{n},{e});'
                  'node["aeroway"~"^(helipad|holding_position)$"]({s},{w},{n},{e}););out geom;'),
+        # (17/12/2026) POWER LINES: the overhead lines, high voltage and low. Their corners are the pylons and poles
+        # (powerart.py); a box's answer is filed by corner (POWER_SPREAD), a tile's own keeps the lines whole
+        'power': ('[out:json][timeout:25];way["power"~"^(line|minor_line)$"]({s},{w},{n},{e});out geom;'),
     }
     AERO_SPREAD = ('aero',)
+    POWER_SPREAD = ('power',)
 
     def __init__(self, cache, net, log=print):
         self.cache, self.net, self.log = cache, net, log
@@ -605,6 +609,23 @@ class OsmExtras:
                         if (tx, ty) in per:
                             per[(tx, ty)].append(el)
                 continue
+            if what in self.POWER_SPREAD:
+                # a line runs through many tiles: each gets the run of its corners that lie in it, with a corner more
+                # at either end (which way the line goes there: worlddata turns a pylon by it), two for a span leaving
+                # the tile (its far pylon is turned the same way as there)
+                g = el.get('geometry') or []
+                runs = {}
+                for i, p in enumerate(g):
+                    if p is None:
+                        continue
+                    mx, my = lonlat_to_merc(p['lon'], p['lat'])
+                    key = (int(mx * n), int(my * n))
+                    if key in per:
+                        lo, hi = runs.get(key, (i, i))
+                        runs[key] = (min(lo, i), max(hi, i))
+                for key, (lo, hi) in runs.items():
+                    per[key].append(dict(el, geometry=g[max(0, lo - 2):hi + 3]))
+                continue
             lon = sum(p['lon'] for p in pts) / len(pts)
             lat = sum(p['lat'] for p in pts) / len(pts)
             mx, my = lonlat_to_merc(lon, lat)
@@ -665,7 +686,7 @@ class OsmExtras:
             else:
                 geoms = [el.get('geometry')] if t == 'way' else \
                         [m.get('geometry') for m in el.get('members', ()) if m.get('role') == 'outer']
-                parts = [[(float(p['lon']), float(p['lat'])) for p in g] for g in geoms if g and len(g) >= 2]
+                parts = [[(float(p['lon']), float(p['lat'])) for p in g if p] for g in geoms if g and len(g) >= 2]
                 if t == 'relation':
                     parts = _join_rings(parts)
             if parts:

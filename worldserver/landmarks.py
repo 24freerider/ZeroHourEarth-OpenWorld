@@ -1116,7 +1116,7 @@ SHADER_HOLES = SHADER[:12] + b'\1' + SHADER[13:]         # the same with the tex
 VERTEX_MATERIAL = struct.pack('<I4B4B4B4Bfff', 0, 248, 248, 248, 0, 248, 248, 248, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0.0, 1.0, 0.0)
 
 
-def w3d(name, model, dead=False, points=()):
+def w3d(name, model, dead=False, points=(), tex_name=None):
     """The model as one .w3d: a skeleton (the root, and a bone for each of fire_points()), a mesh a material, and what holds
     them together."""
     name = name.upper()
@@ -1138,7 +1138,7 @@ def w3d(name, model, dead=False, points=()):
         fn = nor[t[:, 0]]
         tri = np.zeros(len(t), np.dtype([('v', '<u4', 3), ('a', '<u4'), ('n', '<f4', 3), ('d', '<f4')]))
         tri['v'], tri['a'], tri['n'], tri['d'] = t, 13, fn, (fn * pos[t[:, 0]]).sum(1)
-        tex = texture_name(mat, dead).encode('ascii') + b'\0'
+        tex = (tex_name or texture_name)(mat, dead).encode('ascii') + b'\0'
         body = chunk(0x1F, head) + chunk(0x02, pos.astype('<f4').tobytes()) + chunk(0x03, nor.astype('<f4').tobytes()) + \
             chunk(0x20, tri.tobytes()) + chunk(0x22, np.arange(len(pos), dtype='<u4').tobytes()) + \
             chunk(0x28, struct.pack('<IIII', 1, 1, 1, 1)) + \
@@ -1441,7 +1441,7 @@ def ensure(root, entries, log=print, share=None, doing=None):
 
 
 # ------------------------------------------------------------------------------------------------- a look at them
-def view(lm, path, turn=0.6, tilt=0.42, size=(1100, 800), model=None, dead=False):
+def view(lm, path, turn=0.6, tilt=0.42, size=(1100, 800), model=None, dead=False, tex_image=None):
     """A picture of a model as the game's camera would see it (a plain z-buffer, the textures and one sun)."""
     m = model or build(lm)
     W, H = size
@@ -1459,7 +1459,7 @@ def view(lm, path, turn=0.6, tilt=0.42, size=(1100, 800), model=None, dead=False
     ox, oy = W / 2 - k * (lo[0] + hi[0]) / 2, H / 2 + k * (lo[1] + hi[1]) / 2
     sun = np.array([-0.45, -0.55, 0.70])
     for mat, (verts, tris) in m.parts.items():
-        im = texture(*mat)
+        im = tex_image(mat) if tex_image is not None else texture(*mat)
         im = burnt(im, 1) if dead else im
         holes = np.asarray(im.getchannel('A')) > 96 if im.mode == 'RGBA' else None
         tex = np.asarray(im.convert('RGB'), float)

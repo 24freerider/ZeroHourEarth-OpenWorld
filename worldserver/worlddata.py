@@ -22,7 +22,7 @@ import geo                                              # noqa: E402  (the map g
 from online import road_kind, poi_kind                  # noqa: E402
 
 import mvt
-from sources import LRU, merc_to_lonlat, has_aero
+from sources import LRU, merc_to_lonlat, lonlat_to_merc, has_aero
 
 LAYERS = {'streets', 'street_polygons', 'buildings', 'water_polygons', 'ocean', 'water_lines', 'land', 'sites', 'pois',
           'bridges'}
@@ -67,6 +67,9 @@ def active_tag(value):
     return bool(value) and str(value).strip().lower() not in ('no', 'false', '0', 'none')
 
 
+LINK_WIDTH_M = 4.5          # a slip road (motorway_link, primary_link ...): one lane
+
+
 class Road:
     __slots__ = ('kind', 'rtype', 'width', 'pts', 'bbox', 'bridge', 'rank', 'link', 'layer')
 
@@ -79,6 +82,11 @@ class Road:
             self.layer = None
         self.rtype = ROAD_TYPE[kind]
         self.width = ROAD_WIDTH_M[kind] * upm
+        if link and self.rtype in ('TwoLaneDarkDotted', 'TwoLane'):
+            # (17/12/2026) a slip road is one lane: drawn narrow and under the road it leaves (it was a whole main road
+            # with its centre line, seven of them over one junction)
+            self.rtype = 'TwoLane'
+            self.width = min(self.width, LINK_WIDTH_M * upm)
         self.rank = ROAD_RANK[kind]
         self.bbox = (pts[:, 0].min(), pts[:, 1].min(), pts[:, 0].max(), pts[:, 1].max())
 
@@ -213,15 +221,59 @@ def aero_kind(tags):
     return None
 
 
-DENSE_PER_KM2 = 900      # the map generator's dense big city: this many buildings per km2 ...
+class Pylon:
+    """(17/12/2026) A pylon or a pole of an overhead power line (Overpass): a corner of the line, where it stands in world
+    units, which way the line runs there (radians, along it), kind 'pole' or 'pylon25' / 'pylon35' / 'pylon45' (its
+    height in metres: powerart.py)."""
+    __slots__ = ('x', 'y', 'angle', 'kind')
+
+    def __init__(self, x, y, angle, kind):
+        self.x, self.y, self.angle, self.kind = x, y, angle, kind
+
+
+class Span:
+    """(17/12/2026) A span of a power line: from one pylon to the next (x, y, angle of each, as Pylon), the line's kind."""
+    __slots__ = ('x0', 'y0', 'a0', 'x1', 'y1', 'a1', 'kind')
+
+    def __init__(self, x0, y0, a0, x1, y1, a1, kind):
+        self.x0, self.y0, self.a0, self.x1, self.y1, self.a1, self.kind = x0, y0, a0, x1, y1, a1, kind
+
+
+POWER_RANK = {'pole': 0, 'pylon25': 1, 'pylon35': 2, 'pylon45': 3}
+
+
+def power_kind(tags):
+    """What stands at the corners of a line: low voltage (a minor line, or a line under 60 kV: 22 kV in Slovakia) on
+    wooden poles, the rest on steel pylons by their voltage. None: not overhead."""
+    if tags.get('location') in ('underground', 'underwater', 'indoor') or tags.get('line') in ('busbar', 'bay'):
+        return None
+    volts = []
+    for v in str(tags.get('voltage', '')).replace(',', ';').split(';'):
+        try:
+            volts.append(float(v.strip()))
+        except ValueError:
+            pass
+    volt = max(volts) if volts else None
+    if tags.get('power') == 'minor_line' or (volt is not None and volt < 60000):
+        return 'pole'
+    if volt is not None and volt >= 300000:
+        return 'pylon45'
+    if volt is not None and volt >= 150000:
+        return 'pylon35'
+    return 'pylon25'
+
+
+DENSE_PER_KM2 = 900     # the map generator's dense big city: this many buildings per km2 ...
 DENSE_SHARE = 0.28        # ... and this share of the ground built over (Vienna ~40 %, Poltar ~10 %)
 
 
 class TileData:
     __slots__ = ('roads', 'buildings', 'water', 'waterlines', 'land', 'pois', 'bridges', 'pitches', 'extras_ok', 'ok',
-                 'dense', 'squares', 'urban', 'tunnels', 'aero_hint')
+                 'dense', 'squares', 'urban', 'tunnels', 'aero_hint', 'power', 'spans')
 
     def __init__(self):
+        self.power = []                                     # (17/12/2026) pylons and poles standing in the tile, Pylon
+        self.spans = []                                     # ... and the spans between them, their middle in the tile, Span
         self.aero_hint = False                              # (05/12/2026) the tile has a runway or a taxiway
         self.dense = False                                  # a dense big city (the whole tile, ~1.6 km square)
         self.urban = False                                  # (04/12/2026, night) built up: Manhattan's big blocks too
@@ -247,6 +299,8 @@ class Gathered:
         self.pitches = []
         self.squares = []
         self.tunnels = []
+        self.power = []
+        self.spans = []
         self.aero = []
         self.aero_runways = []                  # (05/12/2026) every runway of the tiles read, wherever it lies
         self.complete = True
@@ -512,7 +566,12 @@ class WorldData:
                 td.extras_ok = False
                 return
             found[what] = rings
+        lines = self.extras.elements('power', self.z, tx, ty)
+        if lines is None:
+            td.extras_ok = False
+            return
         n = float(1 << self.z)
+        td.power, td.spans = self._pylons(lines, tx, ty, n)
         lon0, lat0 = (float(v) for v in merc_to_lonlat(tx / n, ty / n))
         lon1, lat1 = (float(v) for v in merc_to_lonlat((tx + 1) / n, (ty + 1) / n))
         for what, rings in found.items():
@@ -530,6 +589,55 @@ class WorldData:
             else:
                 td.squares = out
         td.extras_ok = True
+
+    def _pylons(self, lines, tx, ty, n):
+        """(17/12/2026) The corners of the power lines that lie in tile tx / ty (by the same test the box's answer is
+        filed by: sources.OsmExtras), turned along their line - a corner two lines share is one pylon, the bigger - and
+        the spans between them whose middle lies in the tile. -> ([Pylon], [Span])"""
+        got, spans = {}, []
+
+        def mine(lo, la):
+            mx, my = lonlat_to_merc(lo, la)
+            return int(mx * n) == tx and int(my * n) == ty
+        for _, tags, parts in lines:
+            kind = power_kind(tags)
+            if kind is None:
+                continue
+            for part in parts:
+                if len(part) < 2:
+                    continue
+                lon = np.array([p[0] for p in part])
+                lat = np.array([p[1] for p in part])
+                x, y = self.grid.to_units(lat, lon)
+                P = np.stack([np.asarray(x, float), np.asarray(y, float)], axis=1)
+
+                def turn(i):
+                    """Which way the line runs at corner i: at a bend across the bisector of its two spans."""
+                    d = P[min(len(P) - 1, i + 1)] - P[max(0, i - 1)]
+                    if 0 < i < len(P) - 1:
+                        d1, d2 = P[i] - P[i - 1], P[i + 1] - P[i]
+                        l1, l2 = float(np.hypot(*d1)), float(np.hypot(*d2))
+                        if l1 > 1e-6 and l2 > 1e-6:
+                            d = d1 / l1 + d2 / l2
+                            if float(np.hypot(*d)) < 1e-6:
+                                d = d2
+                    return None if float(np.hypot(*d)) < 1e-6 else math.atan2(float(d[1]), float(d[0]))
+                for i, (lo, la) in enumerate(part):
+                    if i + 1 < len(part) and mine((lo + part[i + 1][0]) / 2, (la + part[i + 1][1]) / 2):
+                        a0, a1 = turn(i), turn(i + 1)
+                        if a0 is not None and a1 is not None and float(np.hypot(*(P[i + 1] - P[i]))) > 1.0:
+                            spans.append(Span(float(P[i, 0]), float(P[i, 1]), a0, float(P[i + 1, 0]), float(P[i + 1, 1]), a1, kind))
+                    if not mine(lo, la):
+                        continue
+                    a = turn(i)
+                    if a is None:
+                        continue
+                    key = (int(round(float(P[i, 0]))), int(round(float(P[i, 1]))))
+                    old = got.get(key)
+                    if old is None or POWER_RANK[kind] > POWER_RANK[old.kind]:
+                        got[key] = Pylon(float(P[i, 0]), float(P[i, 1]), a, kind)
+        spans.sort(key=lambda s: (s.x0, s.y0, s.x1, s.y1))
+        return [got[k] for k in sorted(got)], spans
 
     # ---- the airfields (05/12/2026)
     AERO_REACH = 1          # an airfield's pieces are read from the tiles this many round a rectangle too: an aerodrome
@@ -616,6 +724,8 @@ class WorldData:
             g.pois += [p for p in td.pois if x0 <= p[1] <= x1 and y0 <= p[2] <= y1]
             g.bridges += [a for a in td.bridges if _overlaps(a.bbox, x0, y0, x1, y1)]
             g.tunnels += [r for r in getattr(td, 'tunnels', ()) if _overlaps(r.bbox, x0, y0, x1, y1)]
+            g.power += [p for p in td.power if x0 <= p.x <= x1 and y0 <= p.y <= y1]
+            g.spans += [s for s in td.spans if min(s.x0, s.x1) <= x1 and max(s.x0, s.x1) >= x0 and min(s.y0, s.y1) <= y1 and max(s.y0, s.y1) >= y0]
         for k in (self.aero_keys(x0, y0, x1, y1) if aero else ()):
             got = self.aero_tile(*k, fetch=True)
             if got is None:
@@ -639,6 +749,7 @@ class WorldData:
             if self.extras is not None:
                 self.extras.pitches(self.z, *k)         # on disk: a read; otherwise queued for Overpass
                 self.extras.squares(self.z, *k)
+                self.extras.elements('power', self.z, *k)
         self.prefetch_landcover(x0, y0, x1, y1)
 
     def prefetch_landcover(self, x0, y0, x1, y1):

@@ -98,6 +98,8 @@ zlib(the place's real buildings as light bodies, for where they are no objects: 
 (13/12/2026, protocol 20) OPEN outside a skirmish adds BRG1 after HSE1 in each chunk (bridges.py).
 (13/12/2026, protocol 21) BRG1 styles 4..6 for elevated carriageways, ramps and overpasses.
 (13/12/2026, protocol 22) Bridge road flags 2 and 4 select TwoLane and TwoLaneDarkDotted.
+(17/12/2026, protocol 23) OPEN outside a skirmish ends each chunk with the power lines' wires, PWL1 (chunkgen._chunk_wires):
+its section, then u32 its size and 'PWL1' - found from the end, before HSE1 / BRG1 are read.
 GXRoadPortal props carry road width in scale and face the open road. Open World only.
 (12/12/2026) 30 RELIEVE, from a newly started server to one that still runs: string its code's stamp -> 130 RELIEVED u8: 1 the
 old one ends (its code is another, no game is connected), 0 it stays. Before, an old server kept the port after an update.
@@ -131,14 +133,16 @@ import landmarks                                        # noqa: E402
 import farmodels                                        # noqa: E402
 import sights
 import wireart                                          # noqa: E402
+import powerart                                         # noqa: E402
 import skirmish                                         # noqa: E402
 import arenapack                                        # noqa: E402
 from world import World                                 # noqa: E402
 
-PROTOCOL = 22
+PROTOCOL = 23
 LAYER_BUILDINGS, LAYER_ROADS, LAYER_TREES, LAYER_ZOMBIES, LAYER_CONQUEST = 1, 2, 4, 8, 16
 CONQUEST_ARMY_SHIFT = 5                                 # protocol 6: bits 5-6 the conquest army, 0 A, 1 C, 2 G
 LAYER_SKIRMISH = 128                                    # protocol 13: a skirmish (skirmish.py): its own base map
+OPEN_NO_POWER = 1                                       # protocol 23: a byte after the layers, outside a skirmish (DEV: power lines off)
 M_HELLO, M_SEARCH, M_OPEN, M_CHUNKS, M_POSITION, M_DESTROYED, M_CLOSE, M_POPULATION, M_FARTERRAIN, M_TOWN, M_REGION, M_REGIONMAP, M_PREBAKE, \
     M_SITES, M_SATELLITE, M_GLOBE, M_WARM, M_ARENA, M_STARTS, M_PACK, M_LOOK, M_BUILDINGS, M_SIGHTS = range(1, 24)
 R_HELLO_OK, R_PLACES, R_OPENED, R_CHUNK, R_DONE, R_POPULATION, R_FARTERRAIN, R_TOWN, R_REGION, R_REGIONMAP, R_PREBAKE, \
@@ -309,6 +313,9 @@ class Connection:
             window, layers = self.world.cfg['window_chunks'], LAYER_BUILDINGS | LAYER_ROADS | LAYER_TREES
             if len(p) >= q + 3:                                  # protocol 2
                 window, layers = struct.unpack_from('<HB', p, q)
+            look = 0                                             # protocol 23: more of the place's look (not in a skirmish)
+            if not layers & LAYER_SKIRMISH and len(p) >= q + 4:
+                look = p[q + 3]
             match = None                                         # protocol 14: (first chunk, the player's start, the starts)
             if layers & LAYER_SKIRMISH and len(p) >= q + 13:
                 cx0, cy0, mine, n = struct.unpack_from('<iiBB', p, q + 3)
@@ -673,6 +680,7 @@ class Connection:
             if made:
                 log(f'base map for a {window} x {window} window written: {made}')
             wireart.ensure(self.world.root, self.world.cfg['game_dirs'], log)     # (12/12/2026) the barbed wire's model
+            powerart.ensure(self.world.root, log)                                  # (17/12/2026) the power lines' pylons
         except Exception as ex:
             traceback.print_exc()
             self.error(rid, f'The base map for a {window} x {window} window could not be written: {ex}')
@@ -682,6 +690,8 @@ class Connection:
                         bridge_models=self.game_protocol >= 20 and not layers & LAYER_SKIRMISH,
                         overpasses=self.game_protocol >= 21 and not layers & LAYER_SKIRMISH,
                         road_profiles=self.game_protocol >= 22 and not layers & LAYER_SKIRMISH,
+                        wires=self.game_protocol >= 23 and not layers & LAYER_SKIRMISH and not look & OPEN_NO_POWER,
+                        power=not look & OPEN_NO_POWER,
                         solid=self.game_protocol >= 19 and not layers & LAYER_SKIRMISH)     # (houses.py: one piece near too)
             # the place the skirmish's menu showed: its session, workers and arena go on
             kept = took = None

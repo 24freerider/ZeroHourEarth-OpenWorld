@@ -7,6 +7,7 @@ This folder is for whoever continues the mod next — another AI assistant or a 
 3. [ENGINE_TOUCHPOINTS.md](ENGINE_TOUCHPOINTS.md): every engine file the mod changes, and why.
 4. [../port/PORTING.md](../port/PORTING.md): moving the mod onto a new Generals Vanguard release.
 5. [KNOWN_ISSUES.md](KNOWN_ISSUES.md): open bugs, untested work and the next planned work.
+   **What comes next, in order: [ROADMAP.md](ROADMAP.md).**
 6. [WORKFLOW.md](WORKFLOW.md): build, stage, test, package and git, with the exact commands.
 7. [history/session_dropoff.md](history/session_dropoff.md): the full development log in Slovak. Detailed; look things up there.
 
